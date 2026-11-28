@@ -34,6 +34,7 @@ bool aoc_main_uses(const NsoImage *main);
 // QueryMountAddOnContentCacheSize); true when its symbols cannot be read. A game none of whose
 // modules (sdk aside) does never opens a pack's files: Super Smash Bros. Ultimate only counts and lists.
 bool aoc_module_mounts(const NsoImage *nso);
+bool aoc_module_loads(const NsoImage *nso);
 // Finds everything in the game's sdk and main. False with a sentence in err when the game does not fit.
 bool aoc_locate(const NsoImage *sdk, const NsoImage *main, AocSites *out, char *err, size_t errn);
 // Writes the four bodies into sdk->image (text). Returns the number of changed instructions, or -1.

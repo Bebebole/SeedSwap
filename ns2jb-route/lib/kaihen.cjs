@@ -63,11 +63,14 @@ function checkNs2jb(ns2jb) {
 
 // kaiHEN releases this tool knows (sizes as in the Seedsow save's b_s2_kaihen.lua), newest first.
 // DOWNLOAD is the one to point people to: the newest kaiHEN release still published (20261123 was taken down).
-const DOWNLOAD = '20261117.1';
+const DOWNLOAD = '20261127.1';
 const RELEASES = [
+  {name: '20261127.1', bootstrap: 27948, ro: 29194, hen: 78049, game: 71915},
   {name: '20261123', bootstrap: 27948, ro: 29198, hen: 78763, game: 71761},
+  {name: '20261117.1-s1', bootstrap: 27948, ro: 23854, hen: 87605, game: 63424},
   {name: '20261117.1', bootstrap: 27948, ro: 23854, hen: 78765, game: 63424},
 ];
+const RO_PATHS = ['sdcard/kaihen/bin/ro/main', 'ro/main'];
 
 // ns2jb ae33da1 hen.cjs sdcardFiles(): every file under sdcard/ to the same path; an older flat
 // release's files at their known paths.
@@ -102,15 +105,16 @@ function sdcardFiles(ship) {
 // The unpacked kaiHEN zip: which release it is, and the files it puts on the SD card.
 function readRelease(ship) {
   const size = p => fs.statSync(path.join(ship, p), {throwIfNoEntry: false})?.size;
-  check(size('ro/main') && size('bootstrap.bin'), `${ship} is not an unpacked kaiHEN zip (no ro/main or bootstrap.bin)`);
+  const ro = RO_PATHS.find(p => size(p));
+  check(ro && size('bootstrap.bin'), `${ship} is not an unpacked kaiHEN zip (no ro/main or bootstrap.bin)`);
   const files = sdcardFiles(ship);
   const of = target => { const f = files.find(x => x.target === target); return f && fs.statSync(f.source).size; };
-  const sizes = {bootstrap: size('bootstrap.bin'), ro: size('ro/main'), hen: of('/kaihen/bin/hen/main'), game: of('/kaihen/bin/game/main')};
+  const sizes = {bootstrap: size('bootstrap.bin'), ro: size(ro), hen: of('/kaihen/bin/hen/main'), game: of('/kaihen/bin/game/main')};
   const release = RELEASES.find(r => ['bootstrap', 'ro', 'hen', 'game'].every(k => r[k] === sizes[k]));
-  check(release, `This kaiHEN build isn't one SeedSwap knows (bootstrap.bin ${sizes.bootstrap} B, ro/main ${sizes.ro} B). ` +
+  check(release, `This kaiHEN build isn't one SeedSwap knows (bootstrap.bin ${sizes.bootstrap} B, ${ro} ${sizes.ro} B). ` +
     `Use kaiHEN ${DOWNLOAD} (https://github.com/ouncebrew/kaihen/releases/download/${DOWNLOAD}/kaiHEN-${DOWNLOAD}.zip), ` +
     `or a SeedSwap release made for your kaiHEN.`);
-  return {release, files, bootstrap: path.join(ship, 'bootstrap.bin'), ro: path.join(ship, 'ro/main')};
+  return {release, files, bootstrap: path.join(ship, 'bootstrap.bin'), ro: path.join(ship, ro)};
 }
 
 // Large files already on the card with the same size are not copied again (kaiHEN's small files

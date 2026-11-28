@@ -26,6 +26,7 @@ typedef struct {
     int converted;             // NCAs whose title key was put into the key area
     int code_infos;            // Program NCAs Loader needs the original signature for
     bool complete;             // false: an install that stopped part way (remove it)
+    char signer[64];           // a Switch 2 game dumped in clear: the Switch 2 host whose signature it starts with
 } HomeInstall;
 
 // What installing would take, without writing anything. False with a sentence in err when it cannot be done.

@@ -23,9 +23,14 @@ M.HEN_TITLE_STR = str_char(0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04)
 
 -- [safe] kaiHEN releases this save runs, newest first. bootstrap.bin, ro, hen and game must all
 -- come from one of them; anything else is refused before it can become the RO donor / bootstrap.
--- 20261123: layout and file sizes as in rushinz/seedsow-semi-untethered d2e6fac.
+-- 20261123: layout and file sizes as in rushinz/seedsow-semi-untethered d2e6fac. 20261127.1: the
+-- same code rebuilt; ro is in sdcard/kaihen/bin/ro and OunceShell in sdcard/switch/ounceshell/.
 M.SD_RELEASES = {
+    {name = "20261127.1", bootstrap = 27948, ro = 29194, hen = 78049, game = 71915},
     {name = "20261123",   bootstrap = 27948, ro = 29198, hen = 78763, game = 71761},
+    -- 20261117.1 with the Switch 1 titles HEN (ignotusbucius/kaihen-switch1-titles). Above the
+    -- plain 20261117.1 so the zip mover never puts the stock HEN back over it.
+    {name = "20261117.1-s1", bootstrap = 27948, ro = 23854, hen = 87605, game = 63424},
     {name = "20261117.1", bootstrap = 27948, ro = 23854, hen = 78765, game = 63424},
 }
 M.SD_REQUIRED = {"bootstrap", "ro", "hen", "game"}
@@ -33,24 +38,26 @@ M.SD_ORDER = {"bootstrap", "ro", "hen", "game", "hbmenu", "programs", "lib"}
 
 M.SD_MANIFEST = {
     bootstrap = {path = "/kaihen/bin/bootstrap.bin", size = 27948, optional = false},
-    ro        = {path = "/kaihen/bin/ro/main",       size = 29198, optional = false},
-    hen       = {path = "/kaihen/bin/hen/main",      size = 78763, optional = false},
-    game      = {path = "/kaihen/bin/game/main",     size = 71761, optional = false},
+    ro        = {path = "/kaihen/bin/ro/main",       size = 29194, optional = false},
+    hen       = {path = "/kaihen/bin/hen/main",      size = 78049, optional = false},
+    game      = {path = "/kaihen/bin/game/main",     size = 71915, optional = false},
     hbmenu    = {path = "/hbmenu.nro",               size = 11852414, optional = true},
-    programs  = {path = "/switch/ounceshell.nro",    size = 22352203, optional = true},
-    lib       = {path = "/kaihen/lib/libounce.so.1", size = 2351104, optional = true},
+    programs  = {path = "/switch/ounceshell/ounceshell.nro", size = 22352203, optional = true},
+    lib       = {path = "/kaihen/lib/libounce.so.1", size = 2355200, optional = true},
 }
+M.SD_OLD_PROGRAMS = "/switch/ounceshell.nro"
 
--- Where each part is in an unpacked kaiHEN zip: 20261123 first (its sdcard/ mirrors the card),
--- then the older zips (hen/, game/, programs/ at the top). dir = the part is the folder of its
--- SD_MANIFEST file.
+-- Where each part is in an unpacked kaiHEN zip: 20261127.1 and 20261123 first (their sdcard/
+-- mirrors the card), then the older zips (ro/, hen/, game/, programs/ at the top). dir = the part
+-- is the folder of its SD_MANIFEST file.
 M.SD_SOURCES = {
     bootstrap = {dir = false, "bootstrap.bin"},
-    ro        = {dir = true,  "ro"},
+    ro        = {dir = true,  "sdcard/kaihen/bin/ro", "ro"},
     hen       = {dir = true,  "sdcard/kaihen/bin/hen", "hen"},
     game      = {dir = true,  "sdcard/kaihen/bin/game", "game"},
     hbmenu    = {dir = false, "sdcard/hbmenu.nro", "hbmenu.nro"},
-    programs  = {dir = false, "sdcard/switch/ounceshell.nro", "programs/ounceshell.nro"},
+    programs  = {dir = false, "sdcard/switch/ounceshell/ounceshell.nro", "sdcard/switch/ounceshell.nro",
+                 "programs/ounceshell.nro"},
     lib       = {dir = true,  "sdcard/kaihen/lib"},
 }
 
@@ -137,6 +144,8 @@ function M.verify_sd(e)
         fs.ipc_create_directory(sdh, "/kaihen")
         fs.ipc_create_directory(sdh, "/kaihen/bin")
         fs.ipc_create_directory(sdh, "/switch")
+        fs.ipc_create_directory(sdh, dir_of(M.SD_MANIFEST.programs.path))
+        if source(best_c, "programs") then fs.ipc_delete_file(sdh, M.SD_OLD_PROGRAMS) end
         for _, n in ipairs(M.SD_ORDER) do
             local from = source(best_c, n)
             local dst = M.SD_MANIFEST[n].path
@@ -166,7 +175,7 @@ function M.verify_sd(e)
     end
     if #missing > 0 then
         error("KH: required SD files missing: " .. tbl_concat(missing, ", ") .. ". Copy all of the kaiHEN "
-            .. newest.name .. " zip (bootstrap.bin, ro and sdcard) to the SD card's root and try again")
+            .. newest.name .. " zip (bootstrap.bin and sdcard) to the SD card's root and try again")
     end
     local now = installed()
     local r = M.sd_release(now)
@@ -179,7 +188,7 @@ function M.verify_sd(e)
         end
         error("KH: the kaiHEN files on the SD card are from a kaiHEN build this save doesn't support ("
             .. tbl_concat(bad, "; ") .. "). Copy all of the kaiHEN " .. newest.name
-            .. " zip (bootstrap.bin, ro and sdcard) to the SD card's root and try again."
+            .. " zip (bootstrap.bin and sdcard) to the SD card's root and try again."
             .. " Stopped before the RO swap")
     end
     log("SD files: kaiHEN " .. r.name .. " (sizes checked)")

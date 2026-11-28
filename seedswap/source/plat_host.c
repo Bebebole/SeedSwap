@@ -274,7 +274,7 @@ int save_list_users(Uid *out, int max) { return save_list_users_of(g_title, out,
 int save_list_users_of(uint64_t title, Uid *out, int max) {
     char root[600];
     DIR *d = opendir(saves_root_of(title, root, sizeof(root)));
-    if (!d) return -1;
+    if (!d) return errno == ENOENT ? 0 : -1;
     int n = 0;
     struct dirent *de;
     while ((de = readdir(d)) && n < max) {

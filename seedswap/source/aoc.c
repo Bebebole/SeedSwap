@@ -243,12 +243,19 @@ static bool path_mount_name(const NsoImage *main, char *out, size_t n) {
     return found == 1;
 }
 
+static const char *LOAD_MODULE = "_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi";
+
 bool aoc_main_uses(const NsoImage *main) {
     Syms s;
     if (!syms_open(main, &s)) return false;
     for (int k = 0; k < AOC_TARGETS; k++)
         if (imports(&s, REPLACED[k])) return true;
-    return false;
+    return imports(&s, LOAD_MODULE);
+}
+
+bool aoc_module_loads(const NsoImage *nso) {
+    Syms s;
+    return syms_open(nso, &s) && imports(&s, LOAD_MODULE);
 }
 
 bool aoc_module_mounts(const NsoImage *nso) {

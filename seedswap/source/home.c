@@ -7,7 +7,9 @@
 
 #include "compat/nsofile.h"
 #include "crypto.h"
+#include "hosts.h"
 #include "pkg.h"
+#include "stage.h"
 
 #define MAX_ITEMS 96
 #define MAX_METAS 2
@@ -58,6 +60,7 @@ typedef struct {
     uint64_t size;
     bool convert;      // title key into the key area
     bool cartridge;    // the cartridge mark is cleared
+    bool plain;
     bool program;      // a Program NCA
     uint64_t program_id;
 } Item;
@@ -76,6 +79,14 @@ typedef struct {
 } CodeInfo;
 
 typedef struct {
+    uint64_t id;
+    char name[64];
+    uint8_t *npdm;
+    size_t n;
+    uint8_t info[0x1a4];
+} Donor;
+
+typedef struct {
     VfsFile *f[2];
     Pkg *pkg[2];
     Meta metas[MAX_METAS];
@@ -87,7 +98,18 @@ typedef struct {
     CodeInfo infos[MAX_CODEINFO];
     int info_count;
     HomeInstall info;
+    Donor donor;
 } Job;
+
+static bool exefs_npdm(Nca *n, uint8_t **out, size_t *size);
+static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size_t whyn);
+
+static bool loader_reads_s2(void) {
+    char *img = read_text(VFS_SD, INSTALL_DIR "/image.lua", 256 * 1024);
+    bool ok = img && strstr(img, "name = \"NCA.Reader\"");
+    free(img);
+    return ok;
+}
 
 static int vfs_cb(void *user, uint64_t off, void *buf, size_t n) {
     size_t got = 0;
@@ -100,6 +122,7 @@ static const char *base_name(const char *path) {
 }
 
 static void job_close(Job *j) {
+    free(j->donor.npdm);
     for (int i = 0; i < j->meta_count; i++) free(j->metas[i].cnmt);
     if (j->pkg[1] && j->pkg[1] != j->pkg[0]) pkg_close(j->pkg[1]);
     pkg_close(j->pkg[0]);
@@ -158,6 +181,7 @@ static int add_item(Job *j, Pkg *p, int entry, const uint8_t id[16], char *err, 
     static const uint8_t zero[16];
     it->convert = memcmp(n.header + 0x230, zero, 16) != 0;
     it->cartridge = n.header[0x204] == 1;
+    it->plain = n.e->plain;
     it->program = n.header[0x205] == NCA_PROGRAM;
     it->program_id = rd64(n.header + 0x210);
     nca_close(&n);
@@ -219,11 +243,7 @@ static bool add_meta(Job *j, Pkg *p, const PkgMeta *want, char *err, size_t errn
 static bool job_open(const char *base_path, const char *update_path, const char *keys_path, Job *j, char *err,
                      size_t errn) {
     memset(j, 0, sizeof(*j));
-    char *keys = read_text(VFS_SD, keys_path, 256 * 1024);
-    if (!keys) {
-        snprintf(err, errn, "prod.keys is missing. Put your console's keys file at SD:/switch/prod.keys.");
-        return false;
-    }
+    char *keys = keys_path && keys_path[0] ? read_text(VFS_SD, keys_path, 256 * 1024) : NULL;
     const char *paths[2] = {base_path, update_path && update_path[0] && strcmp(update_path, base_path) ? update_path : NULL};
     char e2[300];
     bool ok = true;
@@ -238,7 +258,7 @@ static bool job_open(const char *base_path, const char *update_path, const char 
             ok = false;
         }
     }
-    memset(keys, 0, strlen(keys));
+    if (keys) memset(keys, 0, strlen(keys));
     free(keys);
     if (!ok) {
         job_close(j);
@@ -277,7 +297,44 @@ static bool job_open(const char *base_path, const char *update_path, const char 
         in->contents++;
         in->bytes += (int64_t)it->size;
         in->converted += it->convert;
-        if (!it->program || !(it->convert || it->cartridge)) continue;
+        if (it->plain && !it->pkg->have_header_key) {
+            snprintf(err, errn, "This game's files are not encrypted. prod.keys is needed to put them on HOME "
+                                "(SD:/switch/prod.keys).");
+            job_close(j);
+            return false;
+        }
+        if (!it->program || !(it->convert || it->cartridge || it->plain)) continue;
+        if (it->plain && (it->program_id >> 56) == 0x04 && !j->donor.npdm) {
+            if (!loader_reads_s2()) {
+                snprintf(err, errn, "The loader on the SD card can't start Switch 2 games from HOME. Put its new install "
+                                    "image on the card first.");
+                job_close(j);
+                return false;
+            }
+            Nca n;
+            memset(&n, 0, sizeof(n));
+            uint8_t *npdm = NULL;
+            size_t nn = 0;
+            char why[300];
+            bool opened = nca_open(it->pkg, it->entry, &n, e2, sizeof(e2));
+            bool read = opened && exefs_npdm(&n, &npdm, &nn);
+            if (opened) nca_close(&n);
+            if (!read) {
+                snprintf(err, errn, "The game's main.npdm can't be read.");
+                job_close(j);
+                return false;
+            }
+            bool found = find_donor(npdm, nn, &j->donor, why, sizeof(why));
+            free(npdm);
+            if (!found) {
+                snprintf(err, errn, "%s", why);
+                job_close(j);
+                return false;
+            }
+            snprintf(in->signer, sizeof(in->signer), "%s", j->donor.name);
+            app_log("HOME: %016llx starts with the signature of host %016llx (%s)", (unsigned long long)it->program_id,
+                    (unsigned long long)j->donor.id, j->donor.name);
+        }
         in->code_infos++;
         bool known = false;
         for (int k = 0; k < j->program_count; k++) known |= j->programs[k] == it->program_id;
@@ -630,6 +687,220 @@ static int no_bcat(Nca *n, uint8_t h[0xc00], Deltas *ds) {
     return 1;
 }
 
+
+static bool hex_id(const char *s, uint64_t *id) {
+    uint64_t v = 0;
+    for (int i = 0; i < 16; i++) {
+        int d = nib(s[i]);
+        if (d < 0) return false;
+        v = v << 4 | (uint64_t)d;
+    }
+    if (s[16]) return false;
+    *id = v;
+    return true;
+}
+
+static bool exefs_file(Nca *n, NcaSection *s, const char *name, uint64_t *at, uint64_t *size) {
+    if (!nca_section(n, 1, 0, s) || s->sparse || (s->encryption != 1 && s->encryption != 3) || s->hash_type != 2)
+        return false;
+    uint64_t pfs_off = rd64(s->fs + 0x40), pfs_size = rd64(s->fs + 0x48);
+    uint8_t h[16];
+    if (pfs_size < 16 || pfs_off + pfs_size > s->end - s->start || !nca_section_read(n, s, pfs_off, h, 16) ||
+        memcmp(h, "PFS0", 4))
+        return false;
+    uint32_t count = rd32(h + 4), strs = rd32(h + 8);
+    size_t tab = 24 * (size_t)count + strs;
+    if (!count || count > 64 || tab > 0x10000 || 16 + tab > pfs_size) return false;
+    uint8_t *t = malloc(tab);
+    bool ok = t && nca_section_read(n, s, pfs_off + 16, t, tab), found = false;
+    for (uint32_t i = 0; ok && !found && i < count; i++) {
+        const uint8_t *e = t + 24 * i;
+        uint32_t no = rd32(e + 16);
+        const char *nm = (const char *)t + 24 * (size_t)count + no;
+        if (no >= strs || !memchr(nm, 0, strs - no)) {
+            ok = false;
+            break;
+        }
+        if (strcmp(nm, name)) continue;
+        uint64_t off = rd64(e), sz = rd64(e + 8);
+        if (off > pfs_size || sz > pfs_size - 16 - tab - off) {
+            ok = false;
+            break;
+        }
+        *at = pfs_off + 16 + tab + off;
+        *size = sz;
+        found = true;
+    }
+    free(t);
+    return ok && found;
+}
+
+static bool exefs_npdm(Nca *n, uint8_t **out, size_t *size) {
+    NcaSection s;
+    uint64_t at, sz;
+    if (!exefs_file(n, &s, "main.npdm", &at, &sz) || sz < 0x80 || sz > 0x4000) return false;
+    uint8_t *b = malloc((size_t)sz);
+    if (!b || !nca_section_read(n, &s, at, b, (size_t)sz) || memcmp(b, "META", 4)) {
+        free(b);
+        return false;
+    }
+    *out = b;
+    *size = (size_t)sz;
+    return true;
+}
+
+static bool acid_range(const uint8_t *npdm, size_t n, uint32_t *off, uint32_t *size) {
+    if (n < 0x80) return false;
+    *off = rd32(npdm + 0x78);
+    *size = rd32(npdm + 0x7c);
+    return *off >= 0x80 && *size && (uint64_t)*off + *size <= n;
+}
+
+static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size_t whyn) {
+    memset(d, 0, sizeof(*d));
+    VfsEntry *ents = NULL;
+    int count = 0, seen = 0;
+    uint32_t goff, gsize;
+    if (!acid_range(game, gn, &goff, &gsize)) {
+        snprintf(why, whyn, "The game's main.npdm is damaged.");
+        return false;
+    }
+    if (vfs_list(VFS_SD, HOSTS_DIR, &ents, &count) != 0) count = 0;
+    for (int i = 0; i < count && !d->npdm; i++) {
+        uint64_t id;
+        if (!ents[i].is_dir || !hex_id(ents[i].name, &id) || (id >> 56) != 0x04) continue;
+        char p[160], w[200] = "";
+        uint8_t *npdm = NULL, *info = NULL;
+        size_t n = 0, in = 0;
+        uint32_t off, size;
+        snprintf(p, sizeof(p), HOSTS_DIR "/%s/main.npdm", ents[i].name);
+        bool ok = read_blob(VFS_SD, p, 0x4000, (void **)&npdm, &n);
+        snprintf(p, sizeof(p), HOSTS_DIR "/%s/codeinfo.bin", ents[i].name);
+        ok = ok && read_blob(VFS_SD, p, 0x1000, (void **)&info, &in) && in == 0x1a4;
+        if (ok) seen++;
+        ok = ok && npdm_acid_key_bits(npdm, n) == 3072 && npdm_host_ok(npdm, n, id, info, in, w, sizeof(w)) &&
+             acid_range(npdm, n, &off, &size) && off == goff && size == gsize;
+        if (ok) {
+            PolicyLine pol[12];
+            int np = stage_policy(game, gn, npdm, n, 0, ents[i].name, pol, 12);
+            for (int k = 0; k < np; k++)
+                if (pol[k].level == POLICY_BLOCKER || strstr(pol[k].text, "could not be read")) ok = false;
+        }
+        if (ok) {
+            d->id = id;
+            d->npdm = npdm;
+            d->n = n;
+            memcpy(d->info, info, sizeof(d->info));
+            npdm = NULL;
+            snprintf(d->name, sizeof(d->name), "%s", ents[i].name);
+            snprintf(p, sizeof(p), HOSTS_DIR "/%s/host.ini", ents[i].name);
+            char *ini = read_text(VFS_SD, p, 4096), *nm = ini ? strstr(ini, "name=") : NULL;
+            if (nm && (nm == ini || nm[-1] == '\n')) {
+                nm += 5;
+                size_t k = strcspn(nm, "\r\n");
+                if (k >= sizeof(d->name)) k = sizeof(d->name) - 1;
+                if (k) snprintf(d->name, sizeof(d->name), "%.*s", (int)k, nm);
+            }
+            free(ini);
+        }
+        free(npdm);
+        free(info);
+    }
+    free(ents);
+    if (d->npdm) return true;
+    snprintf(why, whyn, seen ? "None of the Switch 2 hosts SeedSwap knows can sign for this game."
+                             : "A Switch 2 game from a dump needs a Switch 2 host to start from HOME. Add one in Hosts (-) "
+                               "and start it once, then try again.");
+    return false;
+}
+
+static int donor_npdm(Nca *n, uint8_t h[0xc00], Deltas *ds, const Donor *d, char *err, size_t errn) {
+    NcaSection s;
+    uint64_t at, size;
+    uint32_t off, len, doff, dlen;
+    const char *layout = "The game's code section is laid out in a way SeedSwap can't change.";
+    if (!exefs_file(n, &s, "main.npdm", &at, &size) || size < 0x80 || size > 0x4000) {
+        snprintf(err, errn, "%s", layout);
+        return -1;
+    }
+    uint8_t *old = malloc((size_t)size), *cur = malloc((size_t)size), *ht = NULL, *nt = NULL, *piece = NULL;
+    int r = -1;
+    if (!old || !cur || !nca_section_read(n, &s, at, old, (size_t)size) || memcmp(old, "META", 4) ||
+        !acid_range(old, (size_t)size, &off, &len) || !acid_range(d->npdm, d->n, &doff, &dlen) || off != doff ||
+        len != dlen) {
+        snprintf(err, errn, "%s", layout);
+        goto done;
+    }
+    memcpy(cur, old, (size_t)size);
+    memcpy(cur + off, d->npdm + off, len);
+    uint8_t *meta = NULL;
+    if (!npdm_for_game(d->npdm, d->n, old, (size_t)size, &meta)) {
+        snprintf(err, errn, "Not enough memory.");
+        goto done;
+    }
+    memcpy(cur, meta, 0x70);
+    free(meta);
+    if (!memcmp(cur, old, (size_t)size)) {
+        r = 0;
+        goto done;
+    }
+    uint8_t *fs = h + 0x400 + 0x200 * s.index;
+    uint32_t bs = rd32(fs + 0x28), layers = rd32(fs + 0x2c);
+    uint64_t ht_off = rd64(fs + 0x30), ht_size = rd64(fs + 0x38), pfs_off = rd64(fs + 0x40), pfs_size = rd64(fs + 0x48);
+    uint64_t blocks = bs ? (pfs_size + bs - 1) / bs : 0;
+    if (layers != 2 || bs < 0x200 || bs > (1u << 24) || (bs & (bs - 1)) || ht_size > (1u << 20) || ht_size < blocks * 32 ||
+        ht_off + ht_size > s.end - s.start || at < pfs_off || at + size > pfs_off + pfs_size) {
+        snprintf(err, errn, "%s", layout);
+        goto done;
+    }
+    ht = malloc((size_t)ht_size);
+    nt = malloc((size_t)ht_size);
+    piece = malloc(bs);
+    uint8_t digest[32];
+    if (!ht || !nt || !piece || !nca_section_read(n, &s, ht_off, ht, (size_t)ht_size)) {
+        snprintf(err, errn, "The game's code section can't be read.");
+        goto done;
+    }
+    fsha256(ht, (size_t)ht_size, digest);
+    if (memcmp(digest, fs + 0x08, 32)) {
+        snprintf(err, errn, "%s", layout);
+        goto done;
+    }
+    memcpy(nt, ht, (size_t)ht_size);
+    uint64_t b0 = (at - pfs_off) / bs, b1 = (at + size - 1 - pfs_off) / bs;
+    for (uint64_t b = b0; b <= b1; b++) {
+        size_t pl = (b + 1) * bs <= pfs_size ? bs : (size_t)(pfs_size - b * bs);
+        if (!nca_section_read(n, &s, pfs_off + b * bs, piece, pl)) {
+            snprintf(err, errn, "The game's code section can't be read.");
+            goto done;
+        }
+        int mode = block_mode(piece, pl, bs, ht + 32 * b);
+        if (mode < 0) {
+            snprintf(err, errn, "The game's code section fails its own checksums.");
+            goto done;
+        }
+        uint64_t bstart = pfs_off + b * bs, lo = at > bstart ? at : bstart;
+        uint64_t hi = at + size < bstart + pl ? at + size : bstart + pl;
+        if (lo < hi) memcpy(piece + (lo - bstart), cur + (lo - at), (size_t)(hi - lo));
+        block_hash(piece, pl, bs, mode, nt + 32 * b);
+    }
+    if (!delta_add(ds, s.start + at, old, cur, (size_t)size) ||
+        !delta_add(ds, s.start + ht_off + 32 * b0, ht + 32 * b0, nt + 32 * b0, (size_t)(32 * (b1 - b0 + 1)))) {
+        snprintf(err, errn, "Not enough memory.");
+        goto done;
+    }
+    fsha256(nt, (size_t)ht_size, fs + 0x08);
+    fsha256(fs, 0x200, h + 0x280 + 0x20 * s.index);
+    r = 1;
+done:
+    free(old);
+    free(cur);
+    free(ht);
+    free(nt);
+    free(piece);
+    return r;
+}
+
 static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *stopped, char *err, size_t errn) {
     Item *it = &j->items[index];
     Nca n;
@@ -643,7 +914,31 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
         changed = 1;
         app_log("HOME: %s: control data says the game has no BCAT", n.e->name);
     }
-    if (changed) {
+    bool signed_by_donor = false;
+    if (it->plain && h[0x205] == NCA_PROGRAM && j->donor.npdm && (rd64(h + 0x210) >> 56) == 0x04) {
+        int r = donor_npdm(&n, h, &ds, &j->donor, err, errn);
+        if (r < 0) {
+            deltas_free(&ds);
+            nca_close(&n);
+            return false;
+        }
+        signed_by_donor = true;
+        if (r) app_log("HOME: %s: main.npdm carries %s's signed ACID", n.e->name, j->donor.name);
+    }
+    if (it->plain && h[0x205] == NCA_PROGRAM && j->info_count < MAX_CODEINFO) {
+        CodeInfo *ci = &j->infos[j->info_count++];
+        ci->program = rd64(h + 0x210);
+        memset(ci->entry, 0, sizeof(ci->entry));
+        fsha256(h + 0x200, 0x200, ci->entry);
+        if (signed_by_donor)
+            memcpy(ci->entry + 0x20, j->donor.info, 0x1a4);
+        else
+            fsha256(h + 0x200, 0x200, ci->entry + 0x20 + 0x180);
+    }
+    if (it->plain) {
+        changed = 1;
+        aes128_xts_encrypt(it->pkg->header_key, 0, h, enc, sizeof(h));
+    } else if (changed) {
         aes128_xts_encrypt(it->pkg->header_key, 0, h, enc, sizeof(h));
         if (h[0x205] == NCA_PROGRAM && j->info_count < MAX_CODEINFO) {
             // Loader checks the original header's second signature against the game's NPDM key, using the hash
@@ -728,17 +1023,21 @@ static uint8_t *meta_blob(const Job *j, const Meta *m, size_t *size) {
     wr16(b + 2, (uint16_t)(kept + 1));
     wr16(b + 4, metas);
     b[6] = c[0x14];   // attributes
+    bool s2 = (rd64(c) >> 56) == 0x04;
+    b[7] = c[0xd] ? c[0xd] : s2 ? 1 : 0;
     memcpy(b + 8, c + 0x20, ext);
     uint8_t *info = b + 8 + ext;
     const Item *mi = &j->items[m->item];
     memcpy(info, mi->id, 16);
     wr32(info + 0x10, (uint32_t)mi->size);
     info[0x14] = (uint8_t)(mi->size >> 32);
-    info += 0x18;   // attributes, type (meta) and id offset stay 0
+    if (s2) info[0x15] = 1;
+    info += 0x18;
     for (unsigned r = 0; r < records; r++) {
         const uint8_t *rec = c + 0x20 + ext + 0x38 * r;
         if (rec[0x36] == 6) continue;
         memcpy(info, rec + 0x20, 0x18);
+        if (s2 && !info[0x15]) info[0x15] = 1;
         info += 0x18;
     }
     memcpy(info, c + 0x20 + ext + 0x38 * (size_t)records, 0x10 * (size_t)metas + data);

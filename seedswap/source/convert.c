@@ -459,9 +459,17 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
 
     // 1. code: the update's when there is one
     if (!stage_exefs(have_patch ? &patch : &base, c->program_id, &x, err, errn)) goto done;
+    char main_why[160] = "";
+    size_t main_bytes = 0;
     for (int i = 0; i < x.count; i++) {
         char e2[160];
-        if (nso_load(x.files[i].data, x.files[i].size, &nsos[nmods], e2, sizeof(e2)) != 0) continue;  // not an NSO
+        if (nso_load(x.files[i].data, x.files[i].size, &nsos[nmods], e2, sizeof(e2)) != 0) {
+            if (!strcmp(x.files[i].name, "main")) {
+                snprintf(main_why, sizeof(main_why), "%s", e2);
+                main_bytes = x.files[i].size;
+            }
+            continue;
+        }
         snprintf(mods[nmods].name, sizeof(mods[nmods].name), "%s", x.files[i].name);
         mods[nmods].nso = &nsos[nmods];
         nmods++;
@@ -470,7 +478,8 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
     for (int i = 0; i < nmods; i++)
         if (!strcmp(mods[i].name, "main")) main_nso = mods[i].nso;
     if (!main_nso) {
-        snprintf(err, errn, "The game's main program is not a readable code module.");
+        snprintf(err, errn, "The game's main program can't be read: %s.", main_why[0] ? main_why : "not found");
+        app_log("convert %s: main (%zu bytes): %s", id, main_bytes, main_why[0] ? main_why : "not found");
         goto done;
     }
     int bits = nso_is32(main_nso) ? 32 : 64;

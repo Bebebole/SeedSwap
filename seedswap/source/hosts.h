@@ -45,6 +45,7 @@ typedef struct {
     bool overlay_present;
     int64_t overlay_romfs, overlay_exefs;
     bool user_save;        // the play user has an account save for it
+    bool unserved;         // the loader running now doesn't serve it (or is an old one), so it can't write its data
 } Host;
 
 typedef struct {
@@ -64,12 +65,20 @@ int hosts_find(const HostSet *s, uint64_t id);
 void hosts_hex(uint64_t id, char out[17]);
 
 // ---- NPDM
+// Both shapes are read: a Switch 1 (0x01) NPDM, whose ACID header is at acid+0x200 with a 256-byte
+// RSA-2048 key, and a Switch 2 (0x04) one, at acid+0x300 with a 384-byte RSA-3072 key.
 uint64_t npdm_program(const uint8_t *npdm, size_t n);            // ACI0 program ID, 0 when not an NPDM
-bool npdm_acid_signed(const uint8_t *npdm, size_t n);            // Nintendo's ACID signature checks out
-// The code verification data (0x1a4 bytes: RSA-2048-PSS signature, SHA-256 at 0x180, flag at 0x1a0)
-// verifies under the NPDM's own ACID key.
+unsigned npdm_acid_key_bits(const uint8_t *npdm, size_t n);      // 2048, 3072, or 0 when not an NPDM
+// Nintendo's ACID signature checks out. Only the retail RSA-2048 keys are known here, so this is
+// always false for a Switch 2 NPDM -- not a verdict on it, just that it cannot be checked.
+bool npdm_acid_signed(const uint8_t *npdm, size_t n);
+// The code verification data (0x1a4 bytes: PSS signature from 0, SHA-256 at 0x180, flag at 0x1a0)
+// verifies under the key the NPDM's own ACID carries.
 bool npdm_code_info_ok(const uint8_t *npdm, size_t n, const uint8_t *info, size_t in);
-// A host's own NPDM: signed, names `id`, its ACID allows `id`, and (info != NULL) its code data verifies.
+// A host's own NPDM: names `id`, its ACID allows `id`, and (info != NULL) its code data verifies.
+// A Switch 1 host's ACID signature must check out; a Switch 2 host's cannot be checked here, so its
+// code data is required instead and has to verify under the key its ACID carries. The console's
+// Loader checks the ACID itself when the game starts either way.
 bool npdm_host_ok(const uint8_t *npdm, size_t n, uint64_t id, const uint8_t *info, size_t in, char *why, size_t whyn);
 // The host's NPDM with the game's process fields (META 0x0C-0x20) from `game`. *out: malloc'd, hn bytes.
 bool npdm_for_game(const uint8_t *host, size_t hn, const uint8_t *game, size_t gn, uint8_t **out);
@@ -79,8 +88,11 @@ bool npdm_for_game(const uint8_t *host, size_t hn, const uint8_t *game, size_t g
 // loader like any other host's (hosts_load counts those sources as known).
 bool hosts_npdm(const Host *h, uint8_t **out, size_t *n, char *err, size_t errn);
 // The step that sets up the loader after a restart, for hosts_npdm's message (lib_boot_step's text;
-// a static string). Default "run the launcher (A)".
-void hosts_boot_step(const char *step);
+// a static string; default "run the launcher (A)"), and whether a loader is running now.
+void hosts_boot_step(const char *step, bool loader_running);
+// What to do so the loader writes the host's data (static text): restart first when no loader runs or
+// the running one doesn't serve the host (Host.unserved), else start the host again from HOME.
+const char *hosts_unknown_text(const Host *h);
 
 // ---- loader reports
 typedef struct HostProbe HostProbe;

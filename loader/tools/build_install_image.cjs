@@ -45,6 +45,11 @@
 // make FS's NCA header fixed-key signature failure branch a nop, so games installed for HOME with
 // plain keys open (tools/fs-sig-profile.json; RAM only, until restart). Their bytes come from the
 // full FS dump like the guard's and are fingerprinted whole.
+// Another FS build (--fs-dump <file>): the full FS .text of that console (s2_ml writes it to
+// SD:/kaihen/ml/fs-dump/ when its FS build has no image) replaces --capture and the full dump. The
+// modloader's fs-layout discover() finds every function the image uses in it, the save guard and
+// signature sites through tools/fs-contract-extra.json, and the image is built for that build's
+// offsets (fs.text_bytes and fs.notifier_slot4 tell s2_ml which build it is for).
 'use strict';
 const fs = require('node:fs');
 const os = require('node:os');
@@ -86,12 +91,17 @@ function args(argv) {
     else if (a === '--guard-program') o.guardProgram = v().toLowerCase();
     else if (a === '--guard-profile') o.guardProfile = path.resolve(v());
     else if (a === '--full-capture') o.fullCapture = path.resolve(v());
+    else if (a === '--fs-dump') o.fsDump = path.resolve(v());
     else if (a === '--no-live-sizes') o.liveSizes = false;
     else if (a === '--sig-patch') o.sigPatch = true;
     else if (a === '--sig-profile') o.sigProfile = path.resolve(v());
     else throw Error('unknown option ' + a);
   }
   check([o.plan, o.tree, o.sdRoot].filter(Boolean).length === 1, 'give exactly one of --plan, --tree, --sd-root');
+  if (o.fsDump) {
+    check(!o.capture && !o.fullCapture, '--fs-dump replaces --capture and --full-capture');
+    o.capture = o.fsDump;
+  }
   o.capture ??= path.join(o.ml, 'state/switch2-1gvoAG/native-fs/fs-4.bin');
   if (o.guard) {
     check(/^[0-9a-f]{16}$/.test(o.guardProgram) && !/^0+$/.test(o.guardProgram), 'bad --guard-program ' + o.guardProgram);
@@ -120,7 +130,39 @@ function guardCapture(o, capture) {
     bytes.copy(out, r.offset);
     ranges.push({name: r.name, off: r.offset, bytes: r.size, sha256: r.sha256});
   }
-  return {capture: out, ranges, nonzero, refuse: profile.refuse_result};
+  return {capture: out, ranges, nonzero, refuse: profile.refuse_result, fullSha: sha(full)};
+}
+
+// ---------- sites in another FS build's full dump (--fs-dump) ----------
+// Same shapes as guardCapture and sigSites, at the offsets discover() found. Names and
+// sizes come from the profiles; the bytes from the dump.
+function dumpSites(o, dump, resolve) {
+  const extra = require('./fs_contract_extra.cjs').rows({guard: true, sig: true});
+  const at = name => {
+    const r = extra.find(x => x.name === name);
+    check(r, name + ' has no row in tools/fs-contract-extra.json');
+    const off = resolve(r.site);
+    check(Number.isSafeInteger(off) && off > 0 && off < dump.length, name + ' was not found in the FS dump');
+    return off;
+  };
+  let guard = null, sig = [];
+  if (o.guard) {
+    const profile = JSON.parse(fs.readFileSync(o.guardProfile, 'utf8'));
+    const ranges = profile.ranges.map(p => {
+      const off = at(p.name), bytes = dump.subarray(off, off + p.size);
+      return {name: p.name, off, bytes: p.size, sha256: sha(bytes)};
+    });
+    guard = {capture: dump, ranges, nonzero: dump.length, refuse: profile.refuse_result, fullSha: sha(dump)};
+  }
+  if (o.sigPatch) {
+    const profile = JSON.parse(fs.readFileSync(o.sigProfile, 'utf8'));
+    sig = profile.sites.map(s => {
+      const off = at(s.name), hex = dump.subarray(off, off + 16).toString('hex');
+      check((dump.readUInt32LE(off) & 0x7f000000) === 0x36000000, s.name + ' does not start with tbz');
+      return {name: s.name, offset: off, originalHex: hex, replacementHex: NOP + hex.slice(8)};
+    });
+  }
+  return {guard, sig};
 }
 
 // ---------- signature patch sites ----------
@@ -346,11 +388,23 @@ async function main() {
   const ML = o.ml;
   const capture = fs.readFileSync(o.capture);
   const {validateCapture} = require(path.join(ML, 'lib/native.cjs'));
+  if (o.fsDump) {                                          // the modloader's discover() then finds our sites too
+    const extra = require('./fs_contract_extra.cjs');
+    extra.extend(require(path.join(ML, 'lib/native/fs-contract.json')), extra.rows({guard: o.guard, sig: o.sigPatch}));
+  }
   const validation = validateCapture(capture);
-  const guard = o.guard ? guardCapture(o, capture) : null;
-  const sig = o.sigPatch ? sigSites(o, capture) : [];
   const fsLayout = validation.layout || null;
   const resolve = r => require(path.join(ML, 'lib/native/fs-layout.cjs')).offset(fsLayout, r);
+  let guard, sig;
+  if (o.fsDump) {
+    check(capture.length % 0x1000 === 0 && capture.length >= 0x100000 && capture.length <= 0x1000000, 'the FS dump is not a whole .text: ' + capture.length + ' B');
+    check(!fsLayout || !fsLayout.unavailableLogging.length || !o.logs, 'this FS build has no usable report file calls (' +
+      fsLayout?.unavailableLogging.map(r => r.purpose).join(', ') + '); use --no-logs');
+    ({guard, sig} = dumpSites(o, capture, resolve));
+  } else {
+    guard = o.guard ? guardCapture(o, capture) : null;
+    sig = o.sigPatch ? sigSites(o, capture) : [];
+  }
   const {artifacts} = require(path.join(ML, 'lib/native/artifacts.cjs'));
   const art = artifacts();                                 // checks prebuilt hashes against sources
   const templatesSha = art.manifest.files['templates.json'];
@@ -359,7 +413,10 @@ async function main() {
   const {plan, payload, origin, collection} = loadPlan(o, ML);
   // Same report header lines as install.cjs (FS profile, native components).
   const profileFile = path.join(path.dirname(o.capture), 'manifest.json');
-  if (fs.existsSync(profileFile)) {
+  if (o.fsDump) {
+    plan.nativeProfile = {sha256: validation.sha256, validatedRanges: validation.validatedRanges, pid: '8', programId: '0400000000000000',
+      runtimeLoggingCompatible: validation.runtimeLoggingCompatible, resolution: fsLayout ? 'relocated-functions' : 'verified-offsets'};
+  } else if (fs.existsSync(profileFile)) {
     const p = JSON.parse(fs.readFileSync(profileFile, 'utf8'));
     plan.nativeProfile = {sha256: p.sha256, validatedRanges: p.validatedRanges, pid: p.pid, programId: p.programId,
       runtimeLoggingCompatible: p.runtimeLoggingCompatible, resolution: p.layout ? 'relocated-functions' : 'verified-offsets'};
@@ -517,8 +574,7 @@ async function main() {
       live_sizes: o.liveSizes,
       guard: guard ? {program: o.guardProgram, user: o.guardUser, result: guard.refuse, pid_floor: 'helper RO pid (kind pidfloor)',
         sites: guard.ranges.map(r => ({name: r.name, off: r.off, bytes: r.bytes, sha256: r.sha256})),
-        full_dump_sha256: sha(fs.readFileSync(o.fullCapture || path.resolve(path.dirname(o.guardProfile),
-          JSON.parse(fs.readFileSync(o.guardProfile, 'utf8')).full_dump)))} : false,
+        full_dump_sha256: guard.fullSha} : false,
       verified: {differential: verified, replays: replays.map(r => r.summary)},
     };
     // sizes over 2^53 cannot be Lua numbers; file sizes are well below that (7.2 GB romfs.bin is fine)
@@ -542,8 +598,11 @@ async function main() {
         KINDS.filter(k => c[k]).map(k => k + ' ' + c[k]).join(', ') + ')');
     }
     console.log(`hooks    ${hooks.length}${sig.length ? ' (with ' + sig.map(s => s.name + '@0x' + s.offset.toString(16)).join(', ') + ')' : ''}; fingerprint ${fingerprint.length} rows; context alloc ${layout.bytes} B`);
-    if (guard) console.log(`guard    ${guard.ranges.map(r => r.name + '@0x' + r.off.toString(16) + '/' + r.bytes).join(', ')} from the full dump ` +
-      `(${guard.nonzero} captured bytes agree); program ${o.guardProgram}, allowed user ${o.guardUser}, floor = helper RO pid`);
+    if (guard) console.log(`guard    ${guard.ranges.map(r => r.name + '@0x' + r.off.toString(16) + '/' + r.bytes).join(', ')} from the ` +
+      (o.fsDump ? 'FS dump' : `full dump (${guard.nonzero} captured bytes agree)`) +
+      `; program ${o.guardProgram}, allowed user ${o.guardUser}, floor = helper RO pid`);
+    if (o.fsDump) console.log(`fs dump  ${path.basename(o.fsDump)}: .text 0x${capture.length.toString(16)}, slot 4 at FS+0x${resolve(0x1201b0).toString(16)}, ` +
+      `caves FS+0x${cave.toString(16)}/0x${control.toString(16)}` + (fsLayout ? ', functions found by fingerprint' : ', reference layout'));
     else console.log('guard    off');
     console.log(`sizes    ${o.liveSizes ? 'live (marker live_sizes = true)' : 'planned (stale check on the console)'}`);
     if (o.logs) console.log(`logs     ${LOG_DIR}/${LOG_STEM}NNNN.log (${plan0.diagnostics.size} B report text` +
