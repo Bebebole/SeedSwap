@@ -1,0 +1,152 @@
+{
+  "schema": 1,
+  "about": "Relocation-aware fingerprints for the install image's own FS sites, made from the reference FS .text 8dba242c by tools/fs_contract_extra.cjs. Each row's range joins the modloader's fs-contract.json ranges; `site` is the reference offset the image uses (inside the range).",
+  "reference": "8dba242cc3a7ca8888cc9e9055a840a98f2cb32ab184d9d081949f72afb63e54",
+  "rows": [
+    {
+      "group": "guard",
+      "name": "Save.Open",
+      "site": 969312,
+      "range": {
+        "offset": 969312,
+        "size": 144,
+        "purpose": "Save.Open (save guard: fsp-srv 51 OpenSaveDataFileSystem)",
+        "prefix": "7f2303d5ff0301d1fd7b01a9f65702a9",
+        "sha256": "2c499f52ffeb91e1f91bf1319ec06e3622d3e7cf201056787f127df64c19a111",
+        "edges": [
+          {
+            "at": 48,
+            "size": 128,
+            "sha256": "95a8e32c0a793ca4dbc644659b122fc620c3c9e0b9984bc16ae2e25df52476e4"
+          },
+          {
+            "at": 116,
+            "size": 128,
+            "sha256": "870ea9b1f966761b72025f171092477b2e3ee18a759e8436e8bc77827df01312"
+          }
+        ]
+      }
+    },
+    {
+      "group": "guard",
+      "name": "Save.OpenReadOnly",
+      "site": 969600,
+      "range": {
+        "offset": 969600,
+        "size": 144,
+        "purpose": "Save.OpenReadOnly (save guard: fsp-srv 53 OpenReadOnlySaveDataFileSystem)",
+        "prefix": "7f2303d5ff0301d1fd7b01a9f65702a9",
+        "sha256": "7b19e00da93fd136f730043d38f9fcb9c97a54b6964fe286905b0c43fada47ec",
+        "edges": [
+          {
+            "at": 48,
+            "size": 128,
+            "sha256": "95a8e32c0a793ca4dbc644659b122fc620c3c9e0b9984bc16ae2e25df52476e4"
+          },
+          {
+            "at": 116,
+            "size": 128,
+            "sha256": "870ea9b1f966761b72025f171092477b2e3ee18a759e8436e8bc77827df01312"
+          }
+        ]
+      }
+    },
+    {
+      "group": "reader",
+      "name": "NCA.Reader",
+      "site": 188000,
+      "range": {
+        "offset": 188000,
+        "size": 384,
+        "purpose": "NCA.Reader (Switch 2 reader: NCA reader creator)",
+        "prefix": "7f2303d5ff0301d1fd7b02a9f44f03a9",
+        "sha256": "693e2d8b9f76cef82a4313d079e3e34c72693405978b637514fcac3b728ec362",
+        "edges": [
+          {
+            "at": 64,
+            "size": 128,
+            "sha256": "42c4dd5bd4f8ffe1b472b0e82c8d1399b46b1b91b8492bc69acd9549aa07b115"
+          },
+          {
+            "at": 108,
+            "size": 128,
+            "sha256": "a5cdc8606bf2d917c9c77bda5533c2c104e5048c45b6a7f5c89e00dd53e37729"
+          },
+          {
+            "at": 140,
+            "size": 128,
+            "sha256": "4c55382cbed80a6768e20cfa3b5a798985ff36eb857b7c9cdaabc9902af6360d"
+          },
+          {
+            "at": 164,
+            "size": 128,
+            "sha256": "784c7a8514caa681e22d142c1aff552d55d192717621c3d400023cf7ae542e88"
+          },
+          {
+            "at": 248,
+            "size": 128,
+            "sha256": "b2bfd848a529c3b501e5f8bc168d169f69aa4fb38251546e90899982d90333b6"
+          },
+          {
+            "at": 332,
+            "size": 128,
+            "sha256": "6c31e0438f51063c5f6126aaad16bac0943919bdb8ad8e14795e912ea30ab93b"
+          },
+          {
+            "at": 356,
+            "size": 128,
+            "sha256": "5d3cb8fd894af69d97d9ec8e7c374388949e6a0fa43470ba6c2ddcf41859c6af"
+          }
+        ]
+      }
+    },
+    {
+      "group": "sig",
+      "name": "Sig.Header1",
+      "site": 191960,
+      "range": {
+        "offset": 191928,
+        "size": 64,
+        "purpose": "Sig.Header1 (signature patch: first verify branch)",
+        "prefix": "ff1f03f9ff1b03f9ff1703f9ff1303f9",
+        "sha256": "43f0f85a5458bc78d4c61bfe4069d8dbd7b9f1f28cf9699e259c4dae4015b342",
+        "edges": [
+          {
+            "at": 28,
+            "size": 128,
+            "sha256": "1c96542b143cbb58f1f416a096a0c9c14921280919c17a60c233edf44ff5847f"
+          }
+        ]
+      }
+    },
+    {
+      "group": "sig",
+      "name": "Sig.Header2",
+      "site": 193248,
+      "range": {
+        "offset": 193216,
+        "size": 64,
+        "purpose": "Sig.Header2 (signature patch: second verify branch)",
+        "prefix": "e00319aae80306b900000094e8bb42f9",
+        "sha256": "0c4cbd7fbd5062450b4c763e4c35c1782462b9d1342968196ff0e8bc3a134109",
+        "edges": [
+          {
+            "at": 8,
+            "size": 128,
+            "sha256": "c44fbb9164ff32a5c250c6e80439043ee247467a0c678942c8ee826f4b694e87"
+          },
+          {
+            "at": 28,
+            "size": 128,
+            "sha256": "b7e2e19717c1796fd65efd8fdb34c18827f28920b8c51f300cf2fbec80fccb35"
+          },
+          {
+            "at": 48,
+            "size": 128,
+            "sha256": "b7e2e19717c1796fd65efd8fdb34c18827f28920b8c51f300cf2fbec80fccb35"
+          }
+        ]
+      }
+    }
+  ]
+}

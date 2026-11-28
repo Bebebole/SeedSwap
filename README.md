@@ -3,7 +3,7 @@
 Play your Switch 1 games on a Switch 2. SeedSwap runs them in place of Seedsow Lullaby or another
 Switch 1 game you have installed.
 
-Needs firmware 23.0.1 and kaiHEN 20261117.1.
+Needs firmware 23.0.1 and kaiHEN 20261127.1.
 
 > [!CAUTION]
 > **This is the experimental branch.** It adds Add to HOME, which installs your games on the HOME

@@ -17,6 +17,12 @@ These tools made those files:
 | `tools/build_install_image.cjs` | Builds the runtime, gateway and context from a modloader checkout with the patch applied. |
 | `tools/build_host_image.py` | Builds the host-slot image around it. Run `build --guard-user ffffffffffffffffffffffffffffffff` for a release image. It also has a `guard` command and a `check` command. |
 | `tools/export_templates.cjs` | Makes `tpl.lua` from the modloader's prebuilt templates. |
+| `tools/fs_contract_extra.cjs` | Makes `tools/fs-contract-extra.json` (hashes only), which lets `--fs-dump` find the image's FS sites in another FS build. |
+
+The image is for one FS build. On a console with another build, `s2_ml.lua` saves that build's FS code
+to `SD:/kaihen/ml/fs-dump/` and stops before changing anything. `build_host_image.py build --fs-dump FILE`
+builds an image from that file; in `SD:/kaihen/ml/builds/<any name>/` it is copied into `install/` on
+that build. The dump is FS code: keep it out of the repository.
 
 They are copies from the tree they were written in, so their default paths assume that layout.
 

@@ -27,12 +27,19 @@ static bool fail(char *err, size_t errn, const char *text) {
     return false;
 }
 
+static bool plain_or_ctr_section(Nca *n, int fs_type, NcaSection *s) {
+    return nca_section(n, fs_type, 3, s) || nca_section(n, fs_type, 1, s);
+}
+static bool data_section(Nca *base, Nca *patch, NcaSection *s) {
+    return patch ? nca_section(patch, 0, 4, s) : plain_or_ctr_section(base, 0, s);
+}
+
 // ---- ExeFS
 
 bool stage_exefs(Nca *program, uint64_t program_id, StageExefs *out, char *err, size_t errn) {
     memset(out, 0, sizeof(*out));
     NcaSection s;
-    if (!nca_section(program, 1, 3, &s)) return fail(err, errn, "The game's program has no code section (ExeFS).");
+    if (!plain_or_ctr_section(program, 1, &s)) return fail(err, errn, "The game's program has no code section (ExeFS).");
     uint64_t pfs_off = rd64(s.fs + 0x40), pfs_size = rd64(s.fs + 0x48);
     if (pfs_off + pfs_size > s.end - s.start || pfs_size > 96u * 1024 * 1024)
         return fail(err, errn, "The game's code section lies outside its NCA; the dump is damaged.");
@@ -131,7 +138,8 @@ bool host_npdm_valid(const uint8_t *npdm, size_t n) {
 
 bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size_t game_size, uint8_t **out, char *err,
                 size_t errn) {
-    if (!host_npdm_valid(host, host_size) && !npdm_acid_signed(host, host_size))
+    if (!host_npdm_valid(host, host_size) && !npdm_acid_signed(host, host_size) &&
+        npdm_acid_key_bits(host, host_size) != 3072)
         return fail(err, errn, "The host's NPDM SeedSwap found is not signed by Nintendo.");
     if (game_size < 0x20 || memcmp(game, "META", 4)) return fail(err, errn, "The game's main.npdm is damaged.");
     uint8_t *n = malloc(host_size);
@@ -201,6 +209,7 @@ bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, uin
 typedef struct {
     const uint8_t *aci, *acid;
     uint32_t aci_size, acid_size;
+    uint32_t acid_hdr;
     const uint8_t *data;
     size_t size;
 } Npdm;
@@ -213,7 +222,11 @@ static bool npdm_open(const uint8_t *d, size_t n, Npdm *x) {
     x->aci_size = as;
     x->acid = d + b;
     x->acid_size = bs;
-    return !memcmp(x->aci, "ACI0", 4) && !memcmp(x->acid + 0x200, "ACID", 4);
+    if (memcmp(x->aci, "ACI0", 4)) return false;
+    if (!memcmp(x->acid + 0x200, "ACID", 4)) x->acid_hdr = 0x200;
+    else if (bs >= 0x340 && !memcmp(x->acid + 0x300, "ACID", 4)) x->acid_hdr = 0x300;
+    else return false;
+    return true;
 }
 
 static const uint8_t *region(const uint8_t *block, uint32_t block_size, uint32_t at, uint32_t *size) {
@@ -334,7 +347,7 @@ int stage_policy(const uint8_t *game, size_t game_size, const uint8_t *host, siz
         n = add_line(out, n, max, POLICY_WARNING, text);
     }
     // file-system rights
-    uint64_t host_fs = fs_flags(h.aci, h.aci_size, 0x20) & fs_flags(h.acid, h.acid_size, 0x220);
+    uint64_t host_fs = fs_flags(h.aci, h.aci_size, 0x20) & fs_flags(h.acid, h.acid_size, h.acid_hdr + 0x20);
     uint64_t game_fs = fs_flags(g.aci, g.aci_size, 0x20);
     for (int bit = 0; bit < 64; bit++) {
         if (!((game_fs & ~host_fs) >> bit & 1)) continue;
@@ -579,7 +592,7 @@ static bool push_base(Romfs *r, uint64_t virt, uint64_t len, uint64_t p) {
 }
 
 static bool plan(Romfs *r) {
-    if (!nca_section(r->base, 0, 3, &r->bs))
+    if (!plain_or_ctr_section(r->base, 0, &r->bs))
         return fail(r->err, r->errn, "The base game's program has no game data (RomFS) section that SeedSwap can read.");
     if (r->patch && !nca_section(r->patch, 0, 4, &r->ps))
         return fail(r->err, r->errn, "The update's program has no patch for the game data (BKTR section).");
@@ -689,6 +702,7 @@ static int cmp_extent(const void *a, const void *b) {
 static bool extent_read(Romfs *r, const Extent *e, uint64_t skip, uint8_t *buf, size_t n) {
     if (e->src == 0 && e->sparse)
         return nca_read_ctr_at(r->base, e->pos + skip, r->bs.start + e->phys + skip, buf, n, e->upper);
+    if (e->src == 0 && r->bs.encryption == 1) return nca_read_raw(r->base, r->bs.start + e->phys + skip, buf, n);
     if (e->src == 0) return nca_read_ctr(r->base, r->bs.start + e->phys + skip, buf, n, e->upper);
     if (e->raw) return nca_read_raw(r->patch, r->ps.start + e->phys + skip, buf, n);
     return nca_read_ctr(r->patch, r->ps.start + e->phys + skip, buf, n, e->upper);
@@ -952,13 +966,13 @@ done:
 
 bool stage_romfs_packed(Nca *base, Nca *patch) {
     NcaSection s;
-    if (!nca_section(patch ? patch : base, 0, patch ? 4 : 3, &s)) return false;
+    if (!data_section(base, patch, &s)) return false;
     return rd64(s.fs + 0x178) && rd64(s.fs + 0x180);
 }
 
 bool stage_romfs_size(Nca *base, Nca *patch, uint64_t *size, char *err, size_t errn) {
     NcaSection s;
-    if (!nca_section(patch ? patch : base, 0, patch ? 4 : 3, &s) || memcmp(s.fs + 8, "IVFC", 4)) {
+    if (!data_section(base, patch, &s) || memcmp(s.fs + 8, "IVFC", 4)) {
         snprintf(err, errn, "The game data section cannot be found.");
         return false;
     }

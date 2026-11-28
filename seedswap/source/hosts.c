@@ -81,17 +81,30 @@ void hosts_hex(uint64_t id, char out[17]) { snprintf(out, 17, "%016llx", (unsign
 typedef struct {
     const uint8_t *aci, *acid;
     uint32_t aci_size, acid_size;
+    uint32_t hdr, key;
 } NpdmView;
 
 static bool npdm_view(const uint8_t *d, size_t n, NpdmView *v) {
     if (!d || n < 0x80 || memcmp(d, "META", 4)) return false;
     uint32_t a = rd32(d + 0x70), as = rd32(d + 0x74), b = rd32(d + 0x78), bs = rd32(d + 0x7c);
-    if ((uint64_t)a + as > n || (uint64_t)b + bs > n || as < 0x40 || bs < 0x240) return false;
+    if ((uint64_t)a + as > n || (uint64_t)b + bs > n || as < 0x40) return false;
+    const uint8_t *acid = d + b;
+    uint32_t hdr;
+    if (bs >= 0x240 && !memcmp(acid + 0x200, "ACID", 4)) hdr = 0x200;
+    else if (bs >= 0x340 && !memcmp(acid + 0x300, "ACID", 4)) hdr = 0x300;
+    else return false;
     v->aci = d + a;
     v->aci_size = as;
-    v->acid = d + b;
+    v->acid = acid;
     v->acid_size = bs;
-    return !memcmp(v->aci, "ACI0", 4) && !memcmp(v->acid + 0x200, "ACID", 4);
+    v->hdr = hdr;
+    v->key = hdr / 2;
+    return !memcmp(v->aci, "ACI0", 4);
+}
+
+unsigned npdm_acid_key_bits(const uint8_t *npdm, size_t n) {
+    NpdmView v;
+    return npdm_view(npdm, n, &v) ? v.key * 8 : 0;
 }
 
 uint64_t npdm_program(const uint8_t *npdm, size_t n) {
@@ -101,16 +114,17 @@ uint64_t npdm_program(const uint8_t *npdm, size_t n) {
 
 bool npdm_acid_signed(const uint8_t *npdm, size_t n) {
     NpdmView v;
-    if (!npdm_view(npdm, n, &v)) return false;
-    uint32_t gen = rd32(npdm + 4), signed_size = rd32(v.acid + 0x204);
+    if (!npdm_view(npdm, n, &v) || v.key != 0x100) return false;
+    uint32_t gen = rd32(npdm + 4), signed_size = rd32(v.acid + v.hdr + 4);
     if (gen >= 2 || signed_size < 0x100 || signed_size > v.acid_size - 0x100) return false;
-    return rsa2048_pss_sha256_verify(ACID_MODULI[gen], v.acid, v.acid + 0x100, signed_size);
+    return rsa2048_pss_sha256_verify(ACID_MODULI[gen], v.acid, v.acid + v.key, signed_size);
 }
 
 bool npdm_code_info_ok(const uint8_t *npdm, size_t n, const uint8_t *info, size_t in) {
     NpdmView v;
     if (!npdm_view(npdm, n, &v) || !info || in < 0x1a1 || info[0x1a0] != 1) return false;
-    return rsa2048_pss_sha256_verify_digest(v.acid + 0x100, info, info + 0x180);
+    if (v.key == 0x100) return rsa2048_pss_sha256_verify_digest(v.acid + v.key, info, info + 0x180);
+    return rsa3072_pss_sha256_verify_digest(v.acid + v.key, info, info + 0x180);
 }
 
 bool npdm_host_ok(const uint8_t *npdm, size_t n, uint64_t id, const uint8_t *info, size_t in, char *why, size_t whyn) {
@@ -121,8 +135,13 @@ bool npdm_host_ok(const uint8_t *npdm, size_t n, uint64_t id, const uint8_t *inf
         snprintf(text, sizeof(text), "it names %016llx", (unsigned long long)rd64(v.aci + 0x10));
         return say(why, whyn, text);
     }
-    if (!npdm_acid_signed(npdm, n)) return say(why, whyn, "its ACID signature does not check out");
-    if (id < rd64(v.acid + 0x210) || id > rd64(v.acid + 0x218)) return say(why, whyn, "its ACID does not allow it");
+    if (v.key == 0x100) {
+        if (!npdm_acid_signed(npdm, n)) return say(why, whyn, "its ACID signature does not check out");
+    } else if (!info) {
+        return say(why, whyn, "a Switch 2 host needs its code data as well");
+    }
+    if (id < rd64(v.acid + v.hdr + 0x10) || id > rd64(v.acid + v.hdr + 0x18))
+        return say(why, whyn, "its ACID does not allow it");
     if (info && !npdm_code_info_ok(npdm, n, info, in)) return say(why, whyn, "its code data does not verify under it");
     return true;
 }
@@ -185,7 +204,9 @@ int hosts_find(const HostSet *s, uint64_t id) {
 }
 
 static bool seedsow_npdm(uint8_t **out, size_t *n);
+static void host_file_path(const Host *h, char *out, size_t n);
 static const char *g_boot_step = "run the launcher (A)";
+static bool g_loader_running;
 
 static void host_name(Host *h, AppEntry *apps, int *napps) {
     char p[96];
@@ -285,12 +306,32 @@ bool hosts_npdm(const Host *h, uint8_t **out, size_t *n, char *err, size_t errn)
     }
     if (h->id == SEEDSOW_TITLE && seedsow_npdm(out, n)) return true;
     // Seedsow too: a card without the PC's files learns it from the loader like any other host
-    snprintf(text, sizeof(text), "%s's permissions aren't known yet. Start it once with this loader, restart, %s "
-             "and open SeedSwap again.", h->name, g_boot_step);
+    host_file_path(h, p, sizeof(p));
+    app_log("host %s: permissions not known (loader %s, host file %s)", h->hex,
+            !g_loader_running ? "not running" : h->unserved ? "running, doesn't serve it" : "running, serves it",
+            exists(p) ? "waiting" : "missing");
+    snprintf(text, sizeof(text), "%s", hosts_unknown_text(h));
     return say(err, errn, text);
 }
 
-void hosts_boot_step(const char *step) { g_boot_step = step ? step : "run the launcher (A)"; }
+void hosts_boot_step(const char *step, bool loader_running) {
+    g_boot_step = step ? step : "run the launcher (A)";
+    g_loader_running = loader_running;
+}
+
+const char *hosts_unknown_text(const Host *h) {
+    static char text[320];
+    if (!g_loader_running)
+        snprintf(text, sizeof(text), "%s's permissions aren't known yet. Restart and %s, then start %s from HOME "
+                 "(close it first if it's open) and open SeedSwap again.", h->name, g_boot_step, h->name);
+    else if (h->unserved)
+        snprintf(text, sizeof(text), "%s's permissions aren't known yet. The loader running now doesn't cover it. "
+                 "Restart and %s, then start %s from HOME and open SeedSwap again.", h->name, g_boot_step, h->name);
+    else
+        snprintf(text, sizeof(text), "%s's permissions aren't known yet. Close %s if it's open, start it from HOME, "
+                 "then open SeedSwap again.", h->name, h->name);
+    return text;
+}
 
 // Seedsow's NPDM from before hosts had folders: the file older versions kept, else any game image
 // built for it (then kept in that file). out NULL: only whether there is one.

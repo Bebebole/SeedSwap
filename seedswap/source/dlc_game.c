@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "aoc.h"
 #include "compat/nsofile.h"
@@ -105,10 +106,70 @@ static bool load_entry(VfsFile *f, const Image *x, const char *name, uint8_t **d
 // Whether a module of the game image (sdk and rtld aside) mounts add-on content: 1 yes, 0 never, -1 not
 // known. A game that never does only counts and lists its add-ons (Super Smash Bros. Ultimate: unlocks),
 // so the files in a pack do not matter to it.
-static int image_mounts_add_ons(const char *exefs) {
+static bool has_text(const uint8_t *buf, size_t n, const char *text) {
+    size_t k = strlen(text);
+    for (size_t i = 0; i + k <= n; i++)
+        if (buf[i] == (uint8_t)text[0] && !memcmp(buf + i, text, k)) return true;
+    return false;
+}
+
+static int romfs_nros_mount(VfsFile *rf, const uint8_t header[0x50]) {
+    uint64_t h[10];
+    memcpy(h, header, sizeof(h));
+    if (!rf || h[0] != 0x50 || !h[8] || h[8] > (64u << 20)) return -1;
+    uint8_t *fm = malloc((size_t)h[8]), *strtab = NULL;
+    int verdict = -1, nros = 0;
+    if (!fm || !read_at(rf, (int64_t)h[7], fm, (size_t)h[8])) goto out;
+    verdict = 0;
+    for (size_t pos = 0; pos + 0x20 <= h[8] && verdict == 0;) {
+        uint64_t off, size;
+        uint32_t nl;
+        memcpy(&off, fm + pos + 8, 8);
+        memcpy(&size, fm + pos + 16, 8);
+        memcpy(&nl, fm + pos + 28, 4);
+        if (pos + 0x20 + nl > h[8]) break;
+        const char *name = (const char *)fm + pos + 0x20;
+        pos += 0x20 + ((nl + 3) & ~3u);
+        if (nl < 4 || strncasecmp(name + nl - 4, ".nro", 4) || size < 0x80) continue;
+        nros++;
+        uint64_t base = h[9] + off;
+        uint8_t hdr[0x80], mod0[8], dyn[0x400];
+        int32_t rel;
+        uint32_t m0;
+        if (!read_at(rf, (int64_t)base, hdr, sizeof(hdr)) || memcmp(hdr + 0x10, "NRO0", 4)) continue;
+        memcpy(&m0, hdr + 4, 4);
+        if (m0 + 8 > size || !read_at(rf, (int64_t)(base + m0), mod0, 8)) continue;
+        memcpy(&rel, mod0 + 4, 4);
+        int64_t d = (int64_t)m0 + rel;
+        if (d < 0 || (uint64_t)d + sizeof(dyn) > size || !read_at(rf, (int64_t)base + d, dyn, sizeof(dyn))) continue;
+        uint64_t str_at = 0, str_size = 0;
+        for (size_t i = 0; i + 16 <= sizeof(dyn); i += 16) {
+            uint64_t tag, val;
+            memcpy(&tag, dyn + i, 8);
+            memcpy(&val, dyn + i + 8, 8);
+            if (!tag) break;
+            if (tag == 5 && !str_at) str_at = val;
+            if (tag == 10 && !str_size) str_size = val;
+        }
+        if (!str_at || !str_size || str_size > (4u << 20) || str_at + str_size > size) continue;
+        uint8_t *t = realloc(strtab, (size_t)str_size);
+        if (!t) { verdict = -1; break; }
+        strtab = t;
+        if (!read_at(rf, (int64_t)(base + str_at), strtab, (size_t)str_size)) { verdict = -1; break; }
+        if (has_text(strtab, (size_t)str_size, "MountAddOnContent")) verdict = 1;
+    }
+    if (verdict == 0 && !nros) verdict = -2;
+out:
+    free(strtab);
+    free(fm);
+    return verdict;
+}
+
+static int image_mounts_add_ons(const char *exefs, VfsFile *rf, const uint8_t romfs_header[0x50]) {
     Image *x = calloc(1, sizeof(Image));
     VfsFile *f = vfs_open(VFS_SD, exefs, false);
     int verdict = -1, modules = 0;
+    bool loads = false;
     if (!x || !f) goto out;
     x->size = vfs_size(f);
     size_t want = x->size < HEADER_MAX ? (size_t)x->size : HEADER_MAX;
@@ -130,12 +191,17 @@ static int image_mounts_add_ons(const char *exefs) {
             else {
                 modules++;
                 if (aoc_module_mounts(&nso)) verdict = 1;
+                if (aoc_module_loads(&nso)) loads = true;
             }
         }
         nso_free(&nso);
         free(data);
     }
     if (verdict == 0 && !modules) verdict = -1;
+    if (verdict == 0 && loads) {
+        int r = romfs_nros_mount(rf, romfs_header);
+        if (r != -2) verdict = r;
+    }
 out:
     if (f) vfs_close(f);
     free(x);
@@ -532,7 +598,7 @@ static bool dlc_add_set(const char *const *paths, int npaths, bool strict, const
             char msg[sizeof(out->warning)];
             DlcVerdict v = judge_new(&p->pkg, p->name, built, nbuilt, siblings, nsiblings, paths[k], keys, msg,
                                      sizeof(msg));
-            if (v == DLC_REFUSE && mounts == -2) mounts = image_mounts_add_ons(exefs);
+            if (v == DLC_REFUSE && mounts == -2) mounts = image_mounts_add_ons(exefs, rf, old_header);
             if (v == DLC_REFUSE && mounts == 0) {  // its files are never opened
                 app_log("DLC: let in, as this game never opens add-on files; the dump check said: %s", msg);
                 snprintf(msg, sizeof(msg), "%s isn't signed by Nintendo. This game never opens add-on files, so it "

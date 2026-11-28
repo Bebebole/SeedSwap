@@ -8,7 +8,9 @@
            gives one to another installed game on the console (retitle). The save guard runs in hosting
            mode (program ffffffffffffffff): every listed title, only while it runs a hosted game, may open
            only the guard user's saves. Writes the usual four files plus hosts.ini. --sig-patch adds the
-           two FS signature-check hooks (fs-sig-profile.json) for games installed for HOME.
+           two FS signature-check hooks (fs-sig-profile.json) for games installed for HOME. --fs-dump FILE
+           builds for another FS build from its .text (what s2_ml saves to SD:/kaihen/ml/fs-dump/); put
+           the result in SD:/kaihen/ml/builds/<any name>/ and s2_ml copies it into install on that build.
   retitle  --image DIR --slot OLD --to NEW --out DIR
            What SeedSwap does on the console, for checking: every ASCII copy of OLD in context.bin and
            image.lua and the one u64 in the games table become NEW; image.lua's context checksums and
@@ -63,7 +65,7 @@ def listing(slots) -> str:
     return "\n".join(rows) + "\n"
 
 
-def build(hosts, spares, guard_user, out: Path, quiet=False, first_spare=1, sig_patch=False):
+def build(hosts, spares, guard_user, out: Path, quiet=False, first_spare=1, sig_patch=False, fs_dump=None):
     slots = list(hosts) + [spare_id(first_spare + i) for i in range(spares)]
     for s in slots:
         if not re.fullmatch(r"01[0-9a-f]{14}", s):
@@ -75,6 +77,8 @@ def build(hosts, spares, guard_user, out: Path, quiet=False, first_spare=1, sig_
     put(tree, listing(slots))
     cmd = ["node", str(HERE / "build_install_image.cjs"), "--tree", str(tree), "--guard-program", GUARD_ALL,
            "--guard-user", guard_user, "--out", str(out)] + (["--sig-patch"] if sig_patch else [])
+    if fs_dump:
+        cmd += ["--fs-dump", str(fs_dump)]
     for s in slots:
         cmd += ["--title", s]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -253,6 +257,8 @@ def main(argv=None):
     b.add_argument("--out", type=Path, required=True)
     b.add_argument("--sig-patch", action="store_true",
                    help="also turn off FS's NCA header signature check while the loader is in (games installed for HOME)")
+    b.add_argument("--fs-dump", type=Path,
+                   help="build for another FS build from its .text (SD:/kaihen/ml/fs-dump/fs-<size>-<slot 4>.bin)")
     r = sub.add_parser("retitle")
     r.add_argument("--image", type=Path, required=True)
     r.add_argument("--slot", required=True)
@@ -268,7 +274,7 @@ def main(argv=None):
         hosts = [h.lower() for h in a.host] or [SEEDSOW]
         if not 0 <= a.spares <= 15:
             ap.error("--spares 0..15")
-        print("slots:", build(hosts, a.spares, a.guard_user.lower(), a.out, sig_patch=a.sig_patch))
+        print("slots:", build(hosts, a.spares, a.guard_user.lower(), a.out, sig_patch=a.sig_patch, fs_dump=a.fs_dump))
     elif a.cmd == "retitle":
         retitle(a.image, a.slot.lower(), a.to.lower(), a.out)
         print("wrote", a.out)

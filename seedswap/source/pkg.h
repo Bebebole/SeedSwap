@@ -30,6 +30,7 @@ typedef struct {
     uint64_t offset, size;     // in the dump file
     bool ncz;                  // a compressed NCA
     bool nca;                  // an NCA (or .ncz) whose header decrypted
+    bool plain;                // header and sections stored in clear
     uint8_t content_type;      // NCA_* (from its header)
     uint64_t program_id;       // from its header
     uint8_t rights_id[16];
@@ -72,6 +73,7 @@ typedef struct Pkg {
     int meta_count;
     char *keys;                // prod.keys text (owned copy)
     uint8_t header_key[32];
+    bool have_header_key;
 } Pkg;
 
 // Opens a dump: container, tickets, every NCA header and the content lists. NULL with a sentence in err.

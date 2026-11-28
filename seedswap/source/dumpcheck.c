@@ -48,20 +48,21 @@ static const uint8_t NCA_HEADER_MODULI[2][256] = {
     },
 };
 
-// ---- RSA-2048 public operation: 64 limbs of 32 bits, little-endian, Montgomery multiplication
-#define LIMBS 64
-typedef struct { uint32_t v[LIMBS]; } Big;
+#define LIMBS_MAX 96
+#define RSA_MAX_BYTES (LIMBS_MAX * 4)
+typedef struct { uint32_t v[LIMBS_MAX]; } Big;
 
-static void big_from_be(Big *x, const uint8_t b[256]) {
-    for (int i = 0; i < LIMBS; i++) {
-        const uint8_t *p = b + 256 - 4 * (i + 1);
+static void big_from_be(Big *x, const uint8_t *b, int limbs) {
+    memset(x->v, 0, sizeof(x->v));
+    for (int i = 0; i < limbs; i++) {
+        const uint8_t *p = b + 4 * limbs - 4 * (i + 1);
         x->v[i] = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
     }
 }
 
-static void big_to_be(const Big *x, uint8_t b[256]) {
-    for (int i = 0; i < LIMBS; i++) {
-        uint8_t *p = b + 256 - 4 * (i + 1);
+static void big_to_be(const Big *x, uint8_t *b, int limbs) {
+    for (int i = 0; i < limbs; i++) {
+        uint8_t *p = b + 4 * limbs - 4 * (i + 1);
         p[0] = (uint8_t)(x->v[i] >> 24);
         p[1] = (uint8_t)(x->v[i] >> 16);
         p[2] = (uint8_t)(x->v[i] >> 8);
@@ -69,78 +70,76 @@ static void big_to_be(const Big *x, uint8_t b[256]) {
     }
 }
 
-static int big_cmp(const Big *a, const Big *b) {
-    for (int i = LIMBS - 1; i >= 0; i--)
+static int big_cmp(const Big *a, const Big *b, int limbs) {
+    for (int i = limbs - 1; i >= 0; i--)
         if (a->v[i] != b->v[i]) return a->v[i] < b->v[i] ? -1 : 1;
     return 0;
 }
 
-static void big_sub(uint32_t *a, const uint32_t *b) {  // a -= b over LIMBS limbs (the borrow out is dropped)
+static void big_sub(uint32_t *a, const uint32_t *b, int limbs) {
     uint64_t borrow = 0;
-    for (int i = 0; i < LIMBS; i++) {
+    for (int i = 0; i < limbs; i++) {
         uint64_t d = (uint64_t)a[i] - b[i] - borrow;
         a[i] = (uint32_t)d;
         borrow = (d >> 63) & 1;
     }
 }
 
-// r = a * b / 2^2048 mod n (CIOS); a, b < n
-static void mont_mul(Big *r, const Big *a, const Big *b, const Big *n, uint32_t n0inv) {
-    uint32_t t[LIMBS + 2] = {0};
-    for (int i = 0; i < LIMBS; i++) {
+static void mont_mul(Big *r, const Big *a, const Big *b, const Big *n, uint32_t n0inv, int limbs) {
+    uint32_t t[LIMBS_MAX + 2] = {0};
+    for (int i = 0; i < limbs; i++) {
         uint64_t c = 0;
-        for (int j = 0; j < LIMBS; j++) {
+        for (int j = 0; j < limbs; j++) {
             uint64_t x = (uint64_t)t[j] + (uint64_t)a->v[j] * b->v[i] + c;
             t[j] = (uint32_t)x;
             c = x >> 32;
         }
-        uint64_t x = (uint64_t)t[LIMBS] + c;
-        t[LIMBS] = (uint32_t)x;
-        t[LIMBS + 1] = (uint32_t)(x >> 32);
+        uint64_t x = (uint64_t)t[limbs] + c;
+        t[limbs] = (uint32_t)x;
+        t[limbs + 1] = (uint32_t)(x >> 32);
         uint32_t m = t[0] * n0inv;
         x = (uint64_t)t[0] + (uint64_t)m * n->v[0];
         c = x >> 32;
-        for (int j = 1; j < LIMBS; j++) {
+        for (int j = 1; j < limbs; j++) {
             x = (uint64_t)t[j] + (uint64_t)m * n->v[j] + c;
             t[j - 1] = (uint32_t)x;
             c = x >> 32;
         }
-        x = (uint64_t)t[LIMBS] + c;
-        t[LIMBS - 1] = (uint32_t)x;
-        t[LIMBS] = t[LIMBS + 1] + (uint32_t)(x >> 32);
-        t[LIMBS + 1] = 0;
+        x = (uint64_t)t[limbs] + c;
+        t[limbs - 1] = (uint32_t)x;
+        t[limbs] = t[limbs + 1] + (uint32_t)(x >> 32);
+        t[limbs + 1] = 0;
     }
     Big out;
-    memcpy(out.v, t, sizeof(out.v));
-    if (t[LIMBS] || big_cmp(&out, n) >= 0) big_sub(out.v, n->v);
+    memset(out.v, 0, sizeof(out.v));
+    memcpy(out.v, t, (size_t)limbs * 4);
+    if (t[limbs] || big_cmp(&out, n, limbs) >= 0) big_sub(out.v, n->v, limbs);
     *r = out;
 }
 
-// m = s^65537 mod n
-static bool rsa_public(const uint8_t modulus[256], const uint8_t signature[256], uint8_t out[256]) {
+static bool rsa_public(const uint8_t *modulus, const uint8_t *signature, uint8_t *out, int limbs) {
     Big n, s, r2, one = {{0}}, a, sm;
-    big_from_be(&n, modulus);
-    big_from_be(&s, signature);
-    if (!(n.v[0] & 1) || !n.v[LIMBS - 1] || big_cmp(&s, &n) >= 0) return false;
+    big_from_be(&n, modulus, limbs);
+    big_from_be(&s, signature, limbs);
+    if (!(n.v[0] & 1) || !n.v[limbs - 1] || big_cmp(&s, &n, limbs) >= 0) return false;
     uint32_t inv = n.v[0];                      // n^-1 mod 2^32 by Newton's iteration
     for (int i = 0; i < 5; i++) inv *= 2 - n.v[0] * inv;
     uint32_t n0inv = (uint32_t)0 - inv;
-    // r2 = 2^4096 mod n, by doubling
     memset(&r2, 0, sizeof(r2));
     r2.v[0] = 1;
-    for (int k = 0; k < 2 * 32 * LIMBS; k++) {
-        uint32_t carry = r2.v[LIMBS - 1] >> 31;
-        for (int i = LIMBS - 1; i > 0; i--) r2.v[i] = r2.v[i] << 1 | r2.v[i - 1] >> 31;
+    for (int k = 0; k < 2 * 32 * limbs; k++) {
+        uint32_t carry = r2.v[limbs - 1] >> 31;
+        for (int i = limbs - 1; i > 0; i--) r2.v[i] = r2.v[i] << 1 | r2.v[i - 1] >> 31;
         r2.v[0] <<= 1;
-        if (carry || big_cmp(&r2, &n) >= 0) big_sub(r2.v, n.v);
+        if (carry || big_cmp(&r2, &n, limbs) >= 0) big_sub(r2.v, n.v, limbs);
     }
-    mont_mul(&sm, &s, &r2, &n, n0inv);          // s * R mod n
+    mont_mul(&sm, &s, &r2, &n, n0inv, limbs);
     a = sm;
-    for (int i = 0; i < 16; i++) mont_mul(&a, &a, &a, &n, n0inv);
-    mont_mul(&a, &a, &sm, &n, n0inv);           // s^65537 * R
+    for (int i = 0; i < 16; i++) mont_mul(&a, &a, &a, &n, n0inv, limbs);
+    mont_mul(&a, &a, &sm, &n, n0inv, limbs);
     one.v[0] = 1;
-    mont_mul(&a, &a, &one, &n, n0inv);          // s^65537
-    big_to_be(&a, out);
+    mont_mul(&a, &a, &one, &n, n0inv, limbs);
+    big_to_be(&a, out, limbs);
     return true;
 }
 
@@ -160,27 +159,21 @@ static void mgf1_sha256(const uint8_t *seed, size_t seed_len, uint8_t *out, size
     }
 }
 
-bool rsa2048_pss_sha256_verify(const uint8_t modulus[256], const uint8_t signature[256], const uint8_t *msg, size_t n) {
-    uint8_t mhash[32];
-    sha256(msg, n, mhash);
-    return rsa2048_pss_sha256_verify_digest(modulus, signature, mhash);
-}
-
-bool rsa2048_pss_sha256_verify_digest(const uint8_t modulus[256], const uint8_t signature[256], const uint8_t mhash[32]) {
-    uint8_t em[256];
-    if (!rsa_public(modulus, signature, em)) return false;
-    // emBits = 2047: one leading zero bit, then maskedDB (223 bytes), H (32 bytes), 0xBC
-    if (em[255] != 0xbc || (em[0] & 0x80)) return false;
-    const uint8_t *h = em + 223;
-    uint8_t db[223];
-    memcpy(db, em, sizeof(db));
-    mgf1_sha256(h, 32, db, sizeof(db));
+static bool pss_verify_digest(const uint8_t *modulus, const uint8_t *signature, const uint8_t mhash[32], size_t k) {
+    uint8_t em[RSA_MAX_BYTES], db[RSA_MAX_BYTES];
+    if (k < 64 || k > RSA_MAX_BYTES || k % 4) return false;
+    if (!rsa_public(modulus, signature, em, (int)(k / 4))) return false;
+    if (em[k - 1] != 0xbc || (em[0] & 0x80)) return false;
+    size_t dblen = k - 32 - 1;
+    const uint8_t *h = em + dblen;
+    memcpy(db, em, dblen);
+    mgf1_sha256(h, 32, db, dblen);
     db[0] &= 0x7f;
     size_t i = 0;
-    while (i < sizeof(db) && !db[i]) i++;
-    if (i == sizeof(db) || db[i] != 1) return false;
+    while (i < dblen && !db[i]) i++;
+    if (i == dblen || db[i] != 1) return false;
     const uint8_t *salt = db + i + 1;
-    size_t salt_len = sizeof(db) - i - 1;
+    size_t salt_len = dblen - i - 1;
     uint8_t check[32];
     static const uint8_t zero[8] = {0};
     Sha256 ctx;
@@ -190,6 +183,26 @@ bool rsa2048_pss_sha256_verify_digest(const uint8_t modulus[256], const uint8_t 
     sha256_update(&ctx, salt, salt_len);
     sha256_final(&ctx, check);
     return !memcmp(check, h, 32);
+}
+
+bool rsa2048_pss_sha256_verify(const uint8_t modulus[256], const uint8_t signature[256], const uint8_t *msg, size_t n) {
+    uint8_t mhash[32];
+    sha256(msg, n, mhash);
+    return rsa2048_pss_sha256_verify_digest(modulus, signature, mhash);
+}
+
+bool rsa2048_pss_sha256_verify_digest(const uint8_t modulus[256], const uint8_t signature[256], const uint8_t mhash[32]) {
+    return pss_verify_digest(modulus, signature, mhash, 256);
+}
+
+bool rsa3072_pss_sha256_verify(const uint8_t modulus[384], const uint8_t signature[384], const uint8_t *msg, size_t n) {
+    uint8_t mhash[32];
+    sha256(msg, n, mhash);
+    return rsa3072_pss_sha256_verify_digest(modulus, signature, mhash);
+}
+
+bool rsa3072_pss_sha256_verify_digest(const uint8_t modulus[384], const uint8_t signature[384], const uint8_t mhash[32]) {
+    return pss_verify_digest(modulus, signature, mhash, 384);
 }
 
 bool nca_header_signed(const uint8_t *header) {

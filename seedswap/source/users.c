@@ -122,15 +122,28 @@ bool users_is_ns2jb_bootstrap(const char *path, const uint8_t *d, size_t n, void
     return hit;
 }
 
+static bool starts(const char *s, const char *p) { return !strncmp(s, p, strlen(p)); }
+
+static bool exploit_like(const char *path, const uint8_t *d, size_t n, void *ctx) {
+    (void)d, (void)n, (void)ctx;
+    const char *b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    size_t k = strlen(b);
+    return (k > 4 && !strcmp(b + k - 4, ".iet")) || starts(b, "exploit") || starts(b, "inject") || starts(b, "s2_") ||
+           starts(b, "b_s2_") || starts(b, "n_s2_") || starts(b, "ax_") || !strcmp(b, "core.lua") ||
+           !strcmp(b, "http.lua") || !strcmp(b, "proggy.ttf");
+}
+
 static void add_user(char *list, size_t n, const char *h) {
     if (!listed(list, h) && strlen(list) + 34 < n) snprintf(list + strlen(list), n - strlen(list), "%s%s", list[0] ? "," : "", h);
 }
 
 // The users with an exploit save, never the play user: Seedsow's (the full game's or the demo's save holds
-// the chain's files; looked for while config.ini names none) and ns2jb's (SmileBASIC 4's or its demo's
-// save holds ns2jb's bootstrap; looked for every run, as the PC route can start on any user). Found users
-// are added to config.ini exploit_user, where the loader's install check reads them too. Saves are only
-// opened read-only (platform.h save_find_files, save_check_files).
+// the chain's files) and ns2jb's (SmileBASIC 4's or its demo's save holds ns2jb's bootstrap). Looked for
+// every run. Found users are added to config.ini exploit_user, where the loader's install check reads them
+// too. A listed user is taken off again once none of their saves has the files, nor anything named like a
+// launcher or exploit file (exploit_like), or they have none left; never while a save couldn't be opened or
+// listed. Saves are only opened read-only (platform.h save_find_files, save_check_files).
 static void find_exploit(void) {
     static bool done;
     if (done) return;
@@ -141,14 +154,13 @@ static void find_exploit(void) {
         bool ns2jb;
     } TITLES[] = {{SEEDSOW_TITLE, "Seedsow", false}, {SEEDSOW_DEMO_TITLE, "Seedsow demo", false},
                   {SMILEBASIC_TITLE, "SmileBASIC 4", true}, {SMILEBASIC_DEMO_TITLE, "SmileBASIC 4 demo", true}};
-    char list[400];
-    snprintf(list, sizeof(list), "%s", g_exploit);
-    bool seedsow = !g_exploit[0];
+    char found[400] = "", unsure[400] = "";
     int checked = 0, unreadable = 0, sb4 = 0;
+    bool listing_failed = false;
     for (size_t t = 0; t < sizeof(TITLES) / sizeof(*TITLES); t++) {
-        if (!TITLES[t].ns2jb && !seedsow) continue;
         Uid users[USERS_MAX];
         int n = save_list_users_of(TITLES[t].id, users, USERS_MAX);
+        if (n < 0) listing_failed = true;
         for (int i = 0; i < n; i++) {
             char h[33], file[160];
             uid_hex(&users[i], h);
@@ -161,15 +173,28 @@ static void find_exploit(void) {
                                           (int)(sizeof(CHAIN_FILES) / sizeof(*CHAIN_FILES)), file, sizeof(file));
             if (r < 0) {
                 unreadable++;
+                add_user(unsure, sizeof(unsure), h);
                 app_log("exploit check: %s's %s save couldn't be opened: %s", h, TITLES[t].name, vfs_last_error());
             } else if (r == 1) {
                 if (TITLES[t].ns2jb) add_user(g_ns2jb, sizeof(g_ns2jb), h);
-                if (!listed(list, h))
+                if (!listed(g_exploit, h))
                     app_log("exploit check: %s's %s save has %s, so it is never the play user", h, TITLES[t].name, file);
-                add_user(list, sizeof(list), h);
+                add_user(found, sizeof(found), h);
+            } else if (!TITLES[t].ns2jb && listed(g_exploit, h)) {
+                int b = save_check_files(TITLES[t].id, &users[i], "/", 2, 1u << 20, exploit_like, NULL, file, sizeof(file));
+                if (b) add_user(unsure, sizeof(unsure), h);
+                if (b > 0) app_log("exploit check: %s's %s save has %s, so it stays in exploit_user", h, TITLES[t].name, file);
+                else if (b < 0) app_log("exploit check: %s's %s save couldn't be opened: %s", h, TITLES[t].name, vfs_last_error());
             }
         }
     }
+    char list[400] = "", copy[400];
+    snprintf(copy, sizeof(copy), "%s", g_exploit);
+    for (char *tok = strtok(copy, ", "); tok; tok = strtok(NULL, ", ")) {
+        if (listing_failed || listed(found, tok) || listed(unsure, tok)) add_user(list, sizeof(list), tok);
+        else app_log("exploit check: %s's saves no longer have the exploit's files, so it can play again", tok);
+    }
+    for (char *tok = strtok(found, ","); tok; tok = strtok(NULL, ",")) add_user(list, sizeof(list), tok);
     if (!strcmp(list, g_exploit)) {
         if (!list[0])
             app_log("exploit check: no Seedsow %s has the exploit's files (%d checked, %d couldn't be opened)",
@@ -177,7 +202,7 @@ static void find_exploit(void) {
         return;
     }
     snprintf(g_exploit, sizeof(g_exploit), "%s", list);
-    if (config_set("exploit_user", list)) app_log("config.ini: exploit_user=%s", list);
+    if (config_set("exploit_user", list[0] ? list : NULL)) app_log("config.ini: exploit_user=%s", list);
     else app_log("ERROR config.ini exploit_user not written: %s", vfs_last_error());
 }
 

@@ -2,8 +2,11 @@
 -- Loaded from SD by the hook in the patched s2_kh_ro.lua, after kaiHEN's donor is staged and
 -- before kaiHEN's RO launch; the hook pcalls it and always continues with kaiHEN afterwards.
 --   M1  stage the ns2jb helper RO (/kaihen/ml/helper_ro_main) as RO donor and launch it; reach
---       ro:dmnt through FS's sm: session; export FS's process handle; FS .text base from the
---       notifier vtable, checked with helper 0x10 (another FS build stops here); caves must be empty.
+--       ro:dmnt through FS's sm: session; export FS's process handle; FS .text base and size from
+--       helper 0x10 at the notifier's slot 4. The FS build (.text size, slot 4 offset) picks the
+--       install image: the one in /kaihen/ml/install, or one in /kaihen/ml/builds/<name>/ that is
+--       then copied into install (see switch_image); with none, FS .text is saved read-only to
+--       /kaihen/ml/fs-dump/ for building one on a PC and the stage stops. Caves must be empty.
 --   M2  FS call bridge (port of ns2jb lib/native/bridge.cjs): templates from /kaihen/ml/tpl.lua
 --       staged in the cave, notifier slot 4 hooked per call.
 --   M3  if /kaihen/ml/install/image.lua exists (tools/build_install_image.cjs): install the
@@ -24,15 +27,22 @@ local ML = {}
 
 local HELPER_PATH   = "/kaihen/ml/helper_ro_main"
 local INSTALL_DIR   = "/kaihen/ml/install"
-local NOTIFIER_SLOT4_OFFSET = 0x1201b0   -- GetEventHandle in FS .text (ns2jb fs-abi reference build)
-local FS_TEXT_BYTES = 0x24e000           -- that build's .text size (reference capture a8cf885c)
-local GATEWAY_CAVE  = 0x24d100
-local CONTROL_CAVE  = 0x24d800
+local BUILDS_DIR    = "/kaihen/ml/builds"    -- install images for other FS builds, one folder each
+local DUMP_DIR      = "/kaihen/ml/fs-dump"   -- FS .text of builds without an image (build_install_image.cjs --fs-dump)
+local IMAGE_FILES   = {"runtime.bin", "gateway.bin", "context.bin", "hosts.ini", "image.lua"}   -- image.lua last
 local FS_PROGRAM    = 0x0400000000000000
 local TWO32         = 4294967296
+-- The reference FS build (ns2jb fs-abi, capture a8cf885c). An install image names its own build in
+-- image.lua's fs table; without an image only this build runs M2's bridge self-test.
+local REFERENCE = {name = "a8cf885c", text_bytes = 0x24e000, notifier_slot4 = 0x1201b0, cave = 0x24d100,
+    control_cave = 0x24d800, allocate = 0x0694c0, free = 0x069580, expect = {     -- first 16 bytes
+        [0x1201b0] = "7f2303d5ff8300d1fd7b01a9fd430091",   -- notifier GetEventHandle (slot 4)
+        [0x0694c0] = "7f2303d5ffc300d1fd7b01a9f44f02a9",   -- allocate(size)
+        [0x069580] = "600300b47f2303d5fd7bbda9f50b00f9",   -- free(p, size)
+    }}
 
 local CMD = {challenge = 0x524f0001, info = 0x524f0010, read = 0x524f0011, map = 0x524f0012,
-    unmap = 0x524f0013, patch = 0x524f0014, perm = 0x524f0015}
+    unmap = 0x524f0013, patch = 0x524f0014, perm = 0x524f0015, bulk = 0x524f0016}
 -- Seedsow saves that tools never write: main (research files) and third (exploit save) users of the
 -- first console. Other consoles' come from SeedSwap's SD:/seedswap/config.ini (exploit_user, which
 -- SeedSwap fills by finding the chain's files in a user's Seedsow save, and protected_users); the save
@@ -223,6 +233,162 @@ local function install_nro(h, log)
     return "installed"
 end
 
+-- ===== FS builds: the install image for the running FS, or a dump of a build without one =====
+-- s = {fs, sdh, rt, P, slots, log, sd_str}. A build is {text_bytes, notifier_slot4, cave, control_cave,
+-- allocate, free, expect = {[offset] = first 16 bytes as hex}}; an image's comes from its image.lua.
+local function sd_exists(s, path)
+    local e = s.fs.ipc_get_entry_type(s.sdh, path, 0x301)
+    return e.transport == 0 and e.result == 0
+end
+
+local function build_name(b) return string.format("fs-%x-%x", b.text_bytes, b.notifier_slot4) end
+
+local function fits(b, live) return b ~= nil and b.text_bytes == live.text_bytes and b.notifier_slot4 == live.notifier_slot4 end
+
+local function image_build(s, dir)
+    if not sd_exists(s, dir .. "/image.lua") then return nil end
+    local ok, img = pcall(function()
+        return assert(loadstring(s.sd_str(dir .. "/image.lua", 0x80000), "@" .. dir .. "/image.lua"))()
+    end)
+    local F = ok and type(img) == "table" and img.fs
+    if type(F) ~= "table" or type(img.fingerprint) ~= "table" then
+        s.log("cannot read " .. dir .. "/image.lua: " .. tostring(ok and "no fs table" or img))
+        return nil
+    end
+    local b = {dir = dir, name = string.sub(tostring(F.sha256), 1, 8), text_bytes = F.text_bytes, notifier_slot4 = F.notifier_slot4,
+        cave = F.cave, control_cave = F.control_cave, allocate = F.allocate, free = F.free, expect = {}}
+    for _, row in ipairs(img.fingerprint) do b.expect[row[1]] = string.sub(row[2], 1, 32) end
+    return b
+end
+
+-- The first folder in BUILDS_DIR (by name) whose image is for this FS build.
+local function find_build(s, live)
+    if not sd_exists(s, BUILDS_DIR) then return nil end
+    local names = {}
+    for _, e in ipairs(s.fs.ipc_list_directory(s.sdh, BUILDS_DIR, 1).entries or {}) do
+        if e.type == 0 then names[#names + 1] = e.name end
+    end
+    table.sort(names)
+    for _, n in ipairs(names) do
+        local b = image_build(s, BUILDS_DIR .. "/" .. n)
+        if fits(b, live) then return b end
+    end
+end
+
+local function ensure_dir(s, path)
+    if not sd_exists(s, path) then
+        local r = s.fs.ipc_create_directory(s.sdh, path)
+        assert(r == 0, string.format("cannot create %s (0x%x)", path, r or 0))
+    end
+end
+
+-- path := data (a file there is replaced), then read back. Writes from s.slots.data in 64 KiB parts.
+local function write_file(s, path, data)
+    local fs, sdh, P, slots = s.fs, s.sdh, s.P, s.slots
+    if sd_exists(s, path) then
+        local r = fs.ipc_delete_file(sdh, path)
+        assert(r == 0, string.format("cannot replace %s (0x%x)", path, r or 0))
+    end
+    local cr = fs.ipc_create_file(sdh, path, #data)
+    assert(cr == 0, string.format("cannot create %s (0x%x)", path, cr or 0))
+    local fh, oerr = fs.ipc_open_file(sdh, path, 3, 0x301)
+    assert(fh ~= 0, string.format("cannot open %s (0x%x)", path, oerr or 0))
+    local ok, err = pcall(function()
+        for at = 0, #data - 1, 0x10000 do
+            local part = string.sub(data, at + 1, at + 0x10000)
+            s.rt.wr(slots.data, part)
+            local rp = fs.send_packet(fh, P.packet(1, P.u32s(0) .. P.u32s(0) .. P.u64s(at) .. P.u64s(#part),
+                {a = {{addr = slots.data, size = #part, mode = 1}}}), slots.pkt)
+            assert(rp.transport == 0 and rp.result == 0, "write to " .. path .. " failed")
+        end
+        local rp = fs.send_packet(fh, P.packet(2, ""), slots.pkt)
+        assert(rp.transport == 0 and rp.result == 0, "flush of " .. path .. " failed")
+    end)
+    s.rt.close_handle(fh)
+    if not ok then error(err, 0) end
+    assert(s.sd_str(path, #data + 1) == data, "read-back of " .. path .. " differs")
+end
+
+-- Copy the image in `from` (a BUILDS_DIR folder) into INSTALL_DIR, where SeedSwap edits it. install's
+-- own image (build `cur`) moves to BUILDS_DIR/fs-<size>-<slot 4> unless that folder has an image already,
+-- else it is deleted. The copies go in as .new files and image.lua is renamed in last, so after an
+-- interruption install holds a whole image or no image.lua, and the next boot switches again.
+local function switch_image(s, from, cur)
+    local fs, sdh = s.fs, s.sdh
+    ensure_dir(s, INSTALL_DIR)
+    for _, f in ipairs(IMAGE_FILES) do
+        if sd_exists(s, from .. "/" .. f) then
+            write_file(s, INSTALL_DIR .. "/" .. f .. ".new", s.sd_str(from .. "/" .. f, 0x100000))
+        end
+    end
+    local park = cur and (BUILDS_DIR .. "/" .. build_name(cur)) or nil
+    if park and (park == from or sd_exists(s, park .. "/image.lua")) then park = nil end
+    if park then ensure_dir(s, BUILDS_DIR); ensure_dir(s, park) end
+    for i = #IMAGE_FILES, 1, -1 do                         -- image.lua first
+        local p = INSTALL_DIR .. "/" .. IMAGE_FILES[i]
+        if sd_exists(s, p) then
+            local r
+            if park then r = fs.ipc_rename_file(sdh, p, park .. "/" .. IMAGE_FILES[i]) else r = fs.ipc_delete_file(sdh, p) end
+            assert(r == 0, string.format("cannot move %s out of the way (0x%x)", p, r or 0))
+        end
+    end
+    for _, f in ipairs(IMAGE_FILES) do                     -- image.lua last
+        local p = INSTALL_DIR .. "/" .. f
+        if sd_exists(s, p .. ".new") then
+            local r = fs.ipc_rename_file(sdh, p .. ".new", p)
+            assert(r == 0, string.format("cannot rename %s.new (0x%x)", p, r or 0))
+        end
+    end
+    s.log(string.format("install image for this FS build copied from %s%s", from,
+        park and ("; the previous one moved to " .. park) or (cur and "; the previous one deleted" or "")))
+end
+
+-- FS .text (read-only, helper 0x16 into s.slots.data via bulk(addr, n)) to DUMP_DIR/fs-<size>-<slot 4>.bin,
+-- checked against a second read, plus a .txt about it. Kept when already there. Returns the path.
+local function dump_fs(s, bulk, base, live, about)
+    local fs, sdh, P, slots = s.fs, s.sdh, s.P, s.slots
+    local stem = DUMP_DIR .. "/" .. build_name(live)
+    local path, tmp, n = stem .. ".bin", stem .. ".tmp", live.text_bytes
+    if sd_exists(s, path) then
+        local fh = fs.ipc_open_file(sdh, path, 1, 0x301)
+        local size = fh ~= 0 and fs.ipc_file_get_size(fh) or nil
+        if fh ~= 0 then s.rt.close_handle(fh) end
+        if size == n then return path end
+        assert(fs.ipc_delete_file(sdh, path) == 0, "cannot replace " .. path)
+    end
+    ensure_dir(s, DUMP_DIR)
+    if sd_exists(s, tmp) then fs.ipc_delete_file(sdh, tmp) end
+    local cr = fs.ipc_create_file(sdh, tmp, n)
+    assert(cr == 0, string.format("cannot create %s (0x%x)", tmp, cr or 0))
+    local fh, oerr = fs.ipc_open_file(sdh, tmp, 3, 0x301)
+    assert(fh ~= 0, string.format("cannot open %s (0x%x)", tmp, oerr or 0))
+    local function sd(cmd, at, len, desc)
+        local rp = fs.send_packet(fh, P.packet(cmd, P.u32s(0) .. P.u32s(0) .. P.u64s(at) .. P.u64s(len), desc), slots.pkt)
+        assert(rp.transport == 0 and rp.result == 0, string.format("%s at %d failed", cmd == 0 and "read" or "write", at))
+    end
+    local ok, err = pcall(function()
+        for at = 0, n - 1, 0x10000 do
+            local len = math.min(0x10000, n - at)
+            bulk(base + at, len)
+            sd(1, at, len, {a = {{addr = slots.data, size = len, mode = 1}}})
+        end
+        local rp = fs.send_packet(fh, P.packet(2, ""), slots.pkt)
+        assert(rp.transport == 0 and rp.result == 0, "flush failed")
+        for at = 0, n - 1, 0x10000 do
+            local len = math.min(0x10000, n - at)
+            sd(0, at, len, {b = {{addr = slots.data, size = len, mode = 1}}})
+            local saved = s.rt.rd(slots.data, len)
+            assert(saved == bulk(base + at, len), "FS .text read twice differs at +" .. at)
+        end
+    end)
+    s.rt.close_handle(fh)
+    if not ok then fs.ipc_delete_file(sdh, tmp); error(tmp .. ": " .. tostring(err), 0) end
+    local r = fs.ipc_rename_file(sdh, tmp, path)
+    assert(r == 0, string.format("cannot rename %s (0x%x)", tmp, r or 0))
+    write_file(s, stem .. ".txt", table.concat(about, "\n") .. "\n")
+    return path
+end
+
 function ML.run(h)
     local M, P, env = h.M, h.P, h.env
     local rt, fs, ctx, slots = env.rt, env.fs, env.ctx, env.slots
@@ -296,32 +462,71 @@ function ML.run(h)
     local fsp = env.export_handle(0xFFFF8001, "ml-fs-process").handle
     local vptr = P.u64(read_fs(ctx.notifier.object, 8), 0)
     local slot4 = P.u64(read_fs(vptr + 4 * 8, 8), 0)
-    local base = slot4 - NOTIFIER_SLOT4_OFFSET
-    log(string.format("notifier object=%s vptr=%s slot4=%s -> FS .text base guess %s",
-        hx(ctx.notifier.object), hx(vptr), hx(slot4), hx(base)))
+    log(string.format("notifier object=%s vptr=%s slot4=%s", hx(ctx.notifier.object), hx(vptr), hx(slot4)))
 
     res, out = call(CMD.info, {0, slot4, 0, 0}, fsp)
     local fs_pid = out[0]
-    local text_bytes, free_fs = out[5], out[11]
+    local base, text_bytes, free_fs = out[4], out[5], out[11]
     log(string.format("0x10 result=%s pid=%d program=%s region=%s+%s type=%d perm=%d aslr=%s+%s free(FS)=%s free(RO)=%s",
         hx(res), fs_pid, hx(out[1]), hx(out[4]), hx(out[5]), out[6] % TWO32, out[7] % TWO32,
         hx(out[9]), hx(out[10]), hx(out[11]), hx(out[12])))
     assert(res == 0 and out[1] == FS_PROGRAM, "helper 0x10 did not identify FS")
-    -- Everything below (bridge, caves, install image) is made for one FS build, the reference capture
-    -- a8cf885c. Another build, even on the same firmware, has its code elsewhere: the vtable guess is
-    -- then off and the .text size differs, and the caves would land on live code. Stop here, before
-    -- any FS change.
-    if out[4] ~= base or text_bytes ~= FS_TEXT_BYTES then
-        error(string.format("FS build not supported: .text %s bytes, slot 4 at %s; this loader is for %s and %s " ..
-            "(FS build a8cf885c). FS was not changed.", hx(text_bytes), hx(slot4 - out[4]), hx(FS_TEXT_BYTES),
-            hx(NOTIFIER_SLOT4_OFFSET)))
-    end
+    assert(base % 0x1000 == 0 and slot4 > base and slot4 < base + text_bytes, "slot 4 is not in the FS code region")
+    local live = {text_bytes = text_bytes, notifier_slot4 = slot4 - base}
 
     -- Query any FS address: region {base, size, type, attr, perm}, plus the first free page.
     local function query(addr)
         local r, o = call(CMD.info, {fs_pid, addr, 0, 0}, fsp)
         return {result = r, base = o[4], size = o[5], type = o[6] % TWO32, attr = math.floor(o[6] / TWO32),
             perm = o[7] % TWO32, free = o[11]}
+    end
+    -- n bytes of FS code or read-only data into slots.data (helper 0x16; one region, n <= 64 KiB)
+    local function bulk(addr, n)
+        local rp = fs.send_packet(ro, P.packet(CMD.bulk, P.u64s(fs_pid) .. P.u64s(addr) .. P.u64s(n) .. P.u64s(0),
+            {copies = {fsp}, b = {{addr = slots.data, size = n, mode = 1}}}), slots.pkt2)
+        assert(rp.transport == 0 and rp.result == 0 and P.u64(rp.data, 48) == n,
+            string.format("bulk read at %s failed: transport=0x%x result=0x%x", hx(addr), rp.transport, rp.result or 0))
+        return rt.rd(slots.data, n)
+    end
+
+    -- Which install image: everything below (bridge, caves, hooks) uses its FS build's offsets.
+    local sdh = env.open_sd_card()
+    local function sd_str(path, max) return env.sd_read_file(sdh, path, max).str end
+    local S = {fs = fs, sdh = sdh, rt = rt, P = P, slots = slots, log = log, sd_str = sd_str}
+    local B = image_build(S, INSTALL_DIR)
+    log(string.format("FS build: .text %s bytes, slot 4 at FS+%s; install image %s", hx(live.text_bytes), hx(live.notifier_slot4),
+        B and string.format("for %s (.text %s, slot 4 at FS+%s)", B.name, hx(B.text_bytes), hx(B.notifier_slot4)) or "none"))
+    if not fits(B, live) then
+        local alt = find_build(S, live)
+        if alt then
+            switch_image(S, alt.dir, B)
+            B = image_build(S, INSTALL_DIR)
+            assert(fits(B, live), "the copied install image is not for this FS build")
+        elseif not B and fits(REFERENCE, live) then
+            B = REFERENCE                                  -- M2 bridge self-test
+        else
+            -- Another build has its code elsewhere, so the caves and hooks would land on live code.
+            -- Save its .text for building an image (build_install_image.cjs --fs-dump) and stop before
+            -- any FS change.
+            local about = {"FS .text of this console's FS build, for tools/build_install_image.cjs --fs-dump",
+                string.format(".text %s bytes, notifier slot 4 at FS+%s", hx(live.text_bytes), hx(live.notifier_slot4))}
+            local at = base
+            for _ = 1, 4 do
+                local q = query(at)
+                if q.result ~= 0 or q.size == 0 or q.base > at or q.base + q.size <= at then break end
+                about[#about + 1] = string.format("region FS+%s +%s type %d perm %d", hx(q.base - base), hx(q.size), q.type, q.perm)
+                at = q.base + q.size
+            end
+            about[#about + 1] = B and string.format("install image: FS build %s (.text %s, slot 4 at FS+%s)", B.name,
+                hx(B.text_bytes), hx(B.notifier_slot4)) or "install image: none"
+            about[#about + 1] = "read twice through the helper, identical"
+            local okd, saved = pcall(dump_fs, S, bulk, base, live, about)
+            error(string.format("FS build not supported: .text %s bytes, slot 4 at %s; %s. FS was not changed. %s",
+                hx(live.text_bytes), hx(live.notifier_slot4),
+                B and string.format("the install image is for %s and %s (FS build %s)", hx(B.text_bytes), hx(B.notifier_slot4), B.name)
+                    or "no install image is for it",
+                okd and ("Its code is saved in " .. saved .. " for building one.") or ("Saving its code failed: " .. tostring(saved))))
+        end
     end
 
     local function read128(addr, n)
@@ -342,20 +547,16 @@ function ML.run(h)
         end
         return table.concat(parts)
     end
-    local prologue = read128(base + NOTIFIER_SLOT4_OFFSET, 16)
+    local prologue = read128(base + B.notifier_slot4, 16)
     log("slot4 prologue " .. (prologue and P.hex(prologue) or "read failed"))
-    local zero = read_code(base + GATEWAY_CAVE, 1024) == string.rep("\0", 1024) and
-        read_code(base + CONTROL_CAVE, 256) == string.rep("\0", 256)
+    local zero = read_code(base + B.cave, 1024) == string.rep("\0", 1024) and
+        read_code(base + B.control_cave, 256) == string.rep("\0", 256)
     log("gateway/control caves zero (not installed this boot): " .. tostring(zero))
     log(string.format("milestone 1 done in %d ms", rt.now_ms() - t0))
     assert(zero, "caves are not empty; refusing to stage the bridge")
 
     -- ===== M2: FS call bridge (ns2jb lib/native/bridge.cjs, ported) =====
-    local EXPECT = {                      -- first 16 bytes, from the reference FS capture a8cf885c
-        [0x1201b0] = "7f2303d5ff8300d1fd7b01a9fd430091",   -- notifier GetEventHandle (slot 4)
-        [0x0694c0] = "7f2303d5ffc300d1fd7b01a9f44f02a9",   -- allocate(size)
-        [0x069580] = "600300b47f2303d5fd7bbda9f50b00f9",   -- free(p, size)
-    }
+    local EXPECT = B.expect               -- first 16 bytes of FS functions, from the build's capture
     local function raw_call(cmd, input)
         local rp = fs.send_packet(ro, P.packet(cmd, input, {copies = {fsp}}), slots.pkt2)
         assert(rp.transport == 0, string.format("helper %s transport 0x%x", hx(cmd), rp.transport))
@@ -371,22 +572,20 @@ function ML.run(h)
         local r, rp = raw_call(CMD.perm, P.u64s(fs_pid) .. P.u64s(page) .. P.u64s(0x1000) .. P.u64s(perm))
         return r, P.u64(rp.data, 24)
     end
-    local SLOT4, PAGE = base + NOTIFIER_SLOT4_OFFSET, base + (GATEWAY_CAVE - GATEWAY_CAVE % 0x1000)
+    local SLOT4, PAGE = base + B.notifier_slot4, base + (B.cave - B.cave % 0x1000)
     local original = read_code(SLOT4, 16)
-    assert(P.hex(original) == EXPECT[0x1201b0], "slot 4 prologue differs from the reference FS build")
+    assert(P.hex(original) == EXPECT[B.notifier_slot4], "slot 4 prologue differs from the FS build's capture")
 
     local E, B_raw = ctx.notifier.object, read_fs(ctx.notifier.object + 8, 8)
     local refs = P.u32(read_fs(E + 16, 4), 0)
     log(string.format("notifier E=%s B=%s refs=%d", hx(E), P.hex(B_raw), refs))
     assert(P.u64(B_raw, 0) == ctx.notifier.B and refs == 1, "notifier is not exclusively owned")
 
-    local sdh = env.open_sd_card()
-    local function sd_str(path, max) return env.sd_read_file(sdh, path, max).str end
     local TPL = assert(loadstring(sd_str("/kaihen/ml/tpl.lua", 0x10000), "@/kaihen/ml/tpl.lua"))()
 
     -- Bridge state: the cave moves from the 1024-byte call cave to the 256-byte control cave once
     -- the gateway takes the call cave's place (ns2jb Bridge.controlCave).
-    local br = {cave = base + GATEWAY_CAVE, width = 1024}
+    local br = {cave = base + B.cave, width = 1024}
     br.now = string.rep("\0", br.width)
     local function hook_bytes()
         return P.u32s(0x14000000 + ((br.cave - SLOT4) / 4) % 0x4000000) .. string.rep(P.u32s(0xd503201f), 3)
@@ -458,11 +657,11 @@ function ML.run(h)
     if not (img_ex.transport == 0 and img_ex.result == 0) then
         -- M2 self-test only.
         local okb, errb = pcall(function()
-            local p = fs_call("call1", 0x0694c0, {0x40})
+            local p = fs_call("call1", B.allocate, {0x40})
             log("bridge call allocate(0x40) -> " .. hx(p))
             assert(p > 0x100000000, "allocation result implausible")
             log("allocated block readable via data channel, first 16 B " .. P.hex(string.sub(read_fs(p, 0x40), 1, 16)))
-            log("bridge call free(p, 0x40) -> " .. hx(fs_call("call2", 0x069580, {p, 0x40})))
+            log("bridge call free(p, 0x40) -> " .. hx(fs_call("call2", B.free, {p, 0x40})))
         end)
         bridge_cleanup(false)
         if not okb then error("milestone 2 bridge test failed: " .. tostring(errb)) end
@@ -483,7 +682,7 @@ function ML.run(h)
 
         st.stage = "check FS build"
         assert(text_bytes == F.text_bytes, "FS .text size " .. hx(text_bytes) .. " differs from the image's " .. hx(F.text_bytes))
-        assert(F.cave == GATEWAY_CAVE and F.control_cave == CONTROL_CAVE and F.notifier_slot4 == NOTIFIER_SLOT4_OFFSET,
+        assert(F.cave == B.cave and F.control_cave == B.control_cave and F.notifier_slot4 == B.notifier_slot4,
             "image FS layout differs from this stage's bridge")
         local bad = I.check_fingerprint(img, base, read_code)
         assert(#bad == 0, "FS fingerprint differs at " .. #bad .. " offset(s), first " .. hx(bad[1] or 0))
@@ -755,8 +954,8 @@ function ML.run(h)
 
         st.stage = "switch to control cave"
         stage("")
-        assert(read_code(base + CONTROL_CAVE, 256) == string.rep("\0", 256), "control cave is occupied")
-        br.cave, br.width = base + CONTROL_CAVE, 256
+        assert(read_code(base + B.control_cave, 256) == string.rep("\0", 256), "control cave is occupied")
+        br.cave, br.width = base + B.control_cave, 256
         br.now = string.rep("\0", 256)
 
         st.stage = "write gateway"
@@ -764,7 +963,7 @@ function ML.run(h)
             patch16(row.addr, ZERO16, row.bytes)
             st.gateway_rows = st.gateway_rows + 1
         end
-        assert(read_code(base + GATEWAY_CAVE, #blob.gateway) == blob.gateway, "gateway readback differs")
+        assert(read_code(base + B.cave, #blob.gateway) == blob.gateway, "gateway readback differs")
 
         st.stage = "attach hooks"
         for _, hk in ipairs(I.hooks(img, base)) do
@@ -808,7 +1007,7 @@ function ML.run(h)
     else
         local okg = pcall(function()                     -- gateway rows written so far go back to zero
             for i = st.gateway_rows, 1, -1 do
-                local a = base + GATEWAY_CAVE + (i - 1) * 16
+                local a = base + B.cave + (i - 1) * 16
                 patch16(a, read_code(a, 16), ZERO16)
                 st.gateway_rows = i - 1
             end

@@ -1505,10 +1505,6 @@ static void convert_confirm(int k) {
 static void home_offer(void) {
     const NspInfo *n = &U.nsps[U.sel[TAB_CONVERT]];
     if (!n->inspected) nsp_inspect(&U.nsps[U.sel[TAB_CONVERT]]);
-    if (!U.keys_path[0]) {
-        message(C_WARN, "prod.keys is missing", "Put your console's prod.keys at SD:/switch/prod.keys.");
-        return;
-    }
     if (!n->ok || n->kind == NSP_DLC) {
         message(C_WARN, "Not a game", "Only a base game (with or without its update) can go on HOME.");
         return;
@@ -1542,8 +1538,10 @@ static void home_offer(void) {
     U.dlg = DLG_CONFIRM;
     U.dlg_color = C_ACCENT;
     snprintf(U.dlg_title, sizeof(U.dlg_title), "Add %s to HOME?", U.home.name);
+    char signer[96] = "";
+    if (U.home.signer[0]) snprintf(signer, sizeof(signer), " It starts with the signature of host %s.", U.home.signer);
     snprintf(U.dlg_body, sizeof(U.dlg_body), "Installs it on the SD card with its own HOME icon (%s, %s). "
-             "It starts only while the loader is in, and keeps its own save.%s", ver, size,
+             "It starts only while the loader is in, and keeps its own save.%s%s", ver, size, signer,
              U.home_ours ? "\n\nSeedSwap added it before: A puts it there again, X takes it off HOME." : "");
 }
 

@@ -247,7 +247,9 @@ void lib_load(Library *L) {
     // the play user: config.ini, else the loader guard's user; never the user SeedSwap runs on
     users_load(L);
     L->boot_pc = L->boot_log ? L->boot_log == 2 : users_ns2jb_route();
-    hosts_boot_step(lib_boot_step(L, false));
+    for (int i = 0; i < L->hs.count; i++)
+        L->hs.list[i].unserved = L->loader == LOADER_FIXED || !lib_host_served(L, &L->hs.list[i]);
+    hosts_boot_step(lib_boot_step(L, false), L->loader != LOADER_OFF);
 
     // games parked or described under /seedswap/games/<id>/
     VfsEntry *e;
@@ -539,6 +541,16 @@ static const char *switch_blocker(const Library *L, int idx, bool moving) {
                  L->hs.list[g->host].name);
         return why;
     }
+    if (!g->builtin) {
+        unsigned hns = (unsigned)(H->id >> 56), gns = (unsigned)(g->title_id >> 56);
+        if (!g->title_id && hns != 0x01)
+            return "SeedSwap doesn't know this game's title ID, so it can't go in a Switch 2 host.";
+        if (g->title_id && gns != hns) {
+            snprintf(why, sizeof(why), "%s is a Switch %s title, so it only runs Switch %s games.", H->name,
+                     hns == 0x01 ? "1" : "2", hns == 0x01 ? "1" : "2");
+            return why;
+        }
+    }
     if (L->journal_pending) return "The last switch didn't finish. Check the Log tab first.";
     if (L->loader == LOADER_FIXED) {
         snprintf(why, sizeof(why), "Restart and %s first.", lib_boot_step(L, false));
@@ -576,11 +588,7 @@ static const char *switch_blocker(const Library *L, int idx, bool moving) {
         snprintf(why, sizeof(why), "Start %s once on the play user first.", H->name);
         return why;
     }
-    if (!g->builtin && !H->npdm) {
-        snprintf(why, sizeof(why), "Start %s once from the HOME menu, then open SeedSwap again. If it still says this, "
-                 "restart and %s first.", H->name, lib_boot_step(L, false));
-        return why;
-    }
+    if (!g->builtin && !H->npdm) return hosts_unknown_text(H);
     return NULL;
 }
 
@@ -932,24 +940,30 @@ void lib_set_host(Library *L, int host) {
 int lib_host_candidates(const Library *L, AppEntry *out, int max) {
     AppEntry *all = malloc(256 * sizeof(AppEntry));
     if (!all) return -1;
-    int n = apps_list(all, 256), k = 0, s2 = 0, unknown = 0;
-    char left[200] = "";
+    int n = apps_list(all, 256), k = 0, mismatch = 0, unknown = 0;
+    char left[200] = "", s2[200] = "";
     for (int i = 0; i < n && k < max; i++) {
         uint64_t id = all[i].id;
-        if (hosts_find(&L->hs, id) >= 0 || (id >> 56) != 0x01 || (id & 0xfff)) continue;   // applications only
-        if (all[i].platform > 0) {   // a Switch 2 game: no Switch 1 compatibility layer to host a game in
-            if (s2++ < 8) snprintf(left + strlen(left), sizeof(left) - strlen(left), " %016llx", (unsigned long long)id);
+        unsigned ns = (unsigned)(id >> 56);
+        if (hosts_find(&L->hs, id) >= 0 || (ns != 0x01 && ns != 0x04) || (id & 0xfff)) continue;
+        if (ns == 0x04) {
+            snprintf(s2 + strlen(s2), sizeof(s2) - strlen(s2), " %016llx=%d", (unsigned long long)id, all[i].platform);
+        } else if (all[i].platform > 0) {
+            if (mismatch++ < 8)
+                snprintf(left + strlen(left), sizeof(left) - strlen(left), " %016llx", (unsigned long long)id);
             continue;
+        } else if (all[i].platform < 0) {
+            unknown++;
         }
-        if (all[i].platform < 0) unknown++;
         out[k++] = all[i];
     }
     free(all);
     static bool logged;
-    if (n >= 0 && !logged && (s2 || unknown)) {
+    if (n >= 0 && !logged && (mismatch || unknown || s2[0])) {
         logged = true;
-        app_log("host list: %d Switch 2 game(s) left out%s%s; %d game(s) whose platform the console didn't say", s2,
-                s2 ? ":" : "", left, unknown);
+        app_log("host list: %d game(s) left out, ID and platform disagree%s%s; %d game(s) whose platform the console "
+                "didn't say; Switch 2 IDs (platform):%s", mismatch, mismatch ? ":" : "", left, unknown,
+                s2[0] ? s2 : " none");
     }
     return n < 0 ? -1 : k;
 }

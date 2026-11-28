@@ -17,6 +17,10 @@
 bool rsa2048_pss_sha256_verify(const uint8_t modulus[256], const uint8_t signature[256], const uint8_t *msg, size_t n);
 // The same over a SHA-256 the caller already has (the code verification data Loader checks).
 bool rsa2048_pss_sha256_verify_digest(const uint8_t modulus[256], const uint8_t signature[256], const uint8_t mhash[32]);
+// The same scheme with a 384-byte key: Switch 2 (0x04) NPDMs sign their ACID and their code
+// verification data with RSA-3072 (hosts.c, npdm_view).
+bool rsa3072_pss_sha256_verify(const uint8_t modulus[384], const uint8_t signature[384], const uint8_t *msg, size_t n);
+bool rsa3072_pss_sha256_verify_digest(const uint8_t modulus[384], const uint8_t signature[384], const uint8_t mhash[32]);
 // header: the first 0xC00 bytes of an NCA, decrypted. Cartridge dumps (distribution flag flipped
 // when converted to .nsp) count as signed.
 bool nca_header_signed(const uint8_t *header);

@@ -145,11 +145,31 @@ static int nca_entry_read(void *user, uint64_t off, void *buf, size_t n) {
     return rd(p, off, buf, n) ? 0 : -1;
 }
 
-static bool header_of(Pkg *p, const PkgEntry *e, uint8_t header[0xc00]) {
+static bool header_of(Pkg *p, const PkgEntry *e, uint8_t header[0xc00], bool *plain) {
     uint8_t raw[0xc00];
+    *plain = false;
     if (e->size < 0xc00 || !rd(p, e->offset, raw, sizeof(raw))) return false;
+    if (!memcmp(raw + 0x200, "NCA3", 4)) {
+        memcpy(header, raw, sizeof(raw));
+        return *plain = true;
+    }
+    if (!p->have_header_key) return false;
     aes128_xts_decrypt(p->header_key, 0, raw, header, sizeof(raw));
     return !memcmp(header + 0x200, "NCA3", 4);
+}
+
+static bool plain_sections(Nca *n) {
+    static const uint8_t zero[16];
+    if (memcmp(n->header + 0x230, zero, 16)) {
+        snprintf(n->err, sizeof(n->err), "%s is stored in clear but names a title key.", n->e->name);
+        return false;
+    }
+    for (int i = 0; i < 4; i++)
+        if (rd32(n->header + 0x240 + 16 * i) && n->header[0x400 + 0x200 * i + 4] != 1) {
+            snprintf(n->err, sizeof(n->err), "%s is stored in clear but has an encrypted section.", n->e->name);
+            return false;
+        }
+    return true;
 }
 
 static int generation(const uint8_t *header) {
@@ -217,9 +237,14 @@ bool nca_open(Pkg *p, int entry, Nca *n, char *err, size_t errn) {
     }
     n->pkg = p;
     n->e = &p->entries[entry];
-    if (!header_of(p, n->e, n->header)) {
-        snprintf(err, errn, "%s does not decrypt with the header_key in prod.keys: the keys file is wrong or the dump "
-                 "is damaged.", n->e->name);
+    bool plain = false;
+    if (!header_of(p, n->e, n->header, &plain)) {
+        if (!p->have_header_key)
+            snprintf(err, errn, "prod.keys has no header_key, which %s needs. Put your console's keys file at "
+                     "SD:/switch/prod.keys.", n->e->name);
+        else
+            snprintf(err, errn, "%s does not decrypt with the header_key in prod.keys: the keys file is wrong or the "
+                     "dump is damaged.", n->e->name);
         return false;
     }
     n->size = n->e->size;
@@ -228,7 +253,7 @@ bool nca_open(Pkg *p, int entry, Nca *n, char *err, size_t errn) {
         if (!n->ncz) return false;
         n->size = ncz_nca_size(n->ncz);
     }
-    if (!section_key(n)) {
+    if (!(plain ? plain_sections(n) : section_key(n))) {
         snprintf(err, errn, "%s", n->err);
         nca_close(n);
         return false;
@@ -471,17 +496,14 @@ Pkg *pkg_open(PkgReadFn read, void *user, uint64_t size, const char *keys_text, 
         size_t n = p->entries[i].size < sizeof(t) ? (size_t)p->entries[i].size : sizeof(t);
         if (rd(p, p->entries[i].offset, t, n)) parse_ticket(p, t, n);
     }
-    if (!keys_get(p->keys, "header_key", p->header_key, 32)) {
-        snprintf(err, errn, "prod.keys has no header_key, or it could not be read.");
-        goto fail;
-    }
+    p->have_header_key = keys_get(p->keys, "header_key", p->header_key, 32);
     int ncas = 0, opened = 0;
     for (int i = 0; i < p->count; i++) {
         PkgEntry *e = &p->entries[i];
         if (!ends_with(e->name, ".nca") && !e->ncz) continue;
         ncas++;
         uint8_t h[0xc00];
-        if (!header_of(p, e, h)) continue;
+        if (!header_of(p, e, h, &e->plain)) continue;
         opened++;
         e->nca = true;
         e->content_type = h[0x205];
@@ -491,6 +513,11 @@ Pkg *pkg_open(PkgReadFn read, void *user, uint64_t size, const char *keys_text, 
     }
     if (!ncas) {
         snprintf(err, errn, "The dump holds no game data (no NCA files).");
+        goto fail;
+    }
+    if (!opened && !p->have_header_key) {
+        snprintf(err, errn, "prod.keys is missing or has no header_key. Put your console's keys file at "
+                 "SD:/switch/prod.keys.");
         goto fail;
     }
     if (!opened) {
