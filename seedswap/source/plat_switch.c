@@ -3,6 +3,7 @@
 // framebuffer, double buffered. Files: the SD card and the Seedsow account
 // save through fsp-srv (HEN's FS proxy root, as mxdump/mxwrite use it).
 #include "platform.h"
+#include "pkg.h"
 #include "vfs_raw.h"
 #include "sigcmd.h"
 #include "util.h"
@@ -517,6 +518,58 @@ bool user_name(const Uid *uid, char *out, size_t n) {
     return ok && out[0];
 }
 
+// Names for the games whose control data gave none, from ns's title list (20.0+), as KaiDump does. The buffer is
+// ns's transfer memory: if ns does not answer in time it is left alone, not freed. Not asked again once it failed.
+static void apps_titles(AppEntry *out, int n) {
+    static bool broken;
+    int idx[256], k = 0;
+    u64 ids[256];
+    for (int i = 0; i < n && k < 256; i++)
+        if (!out[i].name[0]) {
+            idx[k] = i;
+            ids[k++] = out[i].id;
+        }
+    if (!k || broken || hosversionBefore(20, 0, 0)) return;
+    size_t entries = (size_t)k * sizeof(NacpLanguageEntry);
+    size_t size = (entries + (size_t)k * sizeof(u64) + sizeof(NsApplicationControlData) + 0xfff) & ~(size_t)0xfff;
+    void *buf = aligned_alloc(0x1000, size);
+    if (!buf) return;
+    memset(buf, 0, size);
+    AsyncValue v;
+    memset(&v, 0, sizeof(v));
+    Result rc = nsListApplicationTitle2(&v, NsApplicationControlSource_Storage, ids, k, buf, size);
+    if (R_FAILED(rc)) {
+        app_log("apps: no title list (0x%x)", (unsigned)rc);
+        broken = true;
+        free(buf);
+        return;
+    }
+    rc = asyncValueWait(&v, 10000000000ull);
+    if (R_FAILED(rc)) {
+        app_log("apps: the title list did not come (0x%x)", (unsigned)rc);
+        broken = true;
+        asyncValueClose(&v);
+        return;
+    }
+    u64 got = 0;
+    s32 at = -1;
+    if (R_SUCCEEDED(asyncValueGetSize(&v, &got)) && got >= entries && R_SUCCEEDED(asyncValueGet(&v, &at, sizeof(at))) &&
+        at >= 0 && (size_t)at <= size && entries <= size - (size_t)at) {
+        const NacpLanguageEntry *e = (const NacpLanguageEntry *)((const u8 *)buf + at);
+        int named = 0;
+        for (int i = 0; i < k; i++) {
+            AppEntry *a = &out[idx[i]];
+            snprintf(a->name, sizeof(a->name), "%.*s", (int)sizeof(e[i].name), e[i].name);
+            for (char *c = a->name; *c; c++)
+                if ((unsigned char)*c < 0x20) *c = ' ';
+            named += a->name[0] != 0;
+        }
+        app_log("apps: %d of %d names from the title list", named, k);
+    }
+    if (serviceIsActive(&v.s)) asyncValueClose(&v);
+    free(buf);
+}
+
 int apps_list(AppEntry *out, int max) {
     if (R_FAILED(nsInitialize())) return -1;
     NsApplicationControlData *cd = malloc(sizeof(*cd));
@@ -536,16 +589,15 @@ int apps_list(AppEntry *out, int max) {
             if (R_SUCCEEDED(nsGetApplicationDeliveryInfo(&di, 1, e->id, 0, &total)) && total >= 1)
                 e->platform = di.data.platform;
             u64 size = 0;
-            if (R_FAILED(nsGetApplicationControlData(NsApplicationControlSource_Storage, e->id, cd, sizeof(*cd), &size)))
-                continue;
-            NacpLanguageEntry *le = NULL;   // the system language's, else another that has a name
-            if (R_SUCCEEDED(nacpGetLanguageEntry(&cd->nacp, &le)) && le)
-                snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(le->name), le->name);
+            if (R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage, e->id, cd, sizeof(*cd), &size)))
+                pkg_nacp_names((const uint8_t *)&cd->nacp, size < sizeof(cd->nacp) ? (size_t)size : sizeof(cd->nacp),
+                               e->name, sizeof(e->name), NULL, 0);
         }
         offset += got;
         if (got < 32) break;
     }
     free(cd);
+    apps_titles(out, n);
     nsExit();
     return n;
 }
@@ -584,8 +636,8 @@ static Result open_loader_root(Service *out, bool *owned) {
 
 // HEN's homebrew commands (libkaihen's protocol.h): 0 GetStatus (its protocol version), 24 GetLayeredFsStatus
 // (phase 10 is Ready), 22 OpenPlugin, and 27 SetSignaturePatches / 28 GetSignaturePatches, which only the HEN
-// of ouncebrew/kaihen#34 has (in kaiHEN 20261201.1, protocol 14, 27 is GetFilesystemProcess, for SeedSwap's
-// plugin; SeedSwap sends 27 only where 28 answers). From 20261201 an unknown command answers sf's
+// of ouncebrew/kaihen#34 has (in kaiHEN 20261201.1, protocol 14, 27 is GetFilesystemProcess, which SeedSwap
+// hands its plugin; SeedSwap sends 27 as SetSignaturePatches only where 28 answers). From 20261201 an unknown command answers sf's
 // UnknownCommandId (0x1ba0a), before it libnx's BadInput; 20261201 has romfs.bin in parts, romfs.replace and
 // exefs/main.npdm (level 3) but no signature patches. 20261128's HEN (213444 bytes) is the one build with
 // LayeredFS that leaves Switch 1 games out.
@@ -593,6 +645,7 @@ static Result open_loader_root(Service *out, bool *owned) {
 #define HEN_OPEN_PLUGIN 22
 #define HEN_GET_LAYEREDFS_STATUS 24
 #define HEN_SET_SIGNATURE_PATCHES 27
+#define HEN_GET_FILESYSTEM_PROCESS 27
 #define HEN_GET_SIGNATURE_PATCHES 28
 #define HEN_UNKNOWN_COMMAND 0x1ba0a
 
@@ -649,14 +702,42 @@ static bool plugin_status(SigCmdStatus *st) {
     return R_SUCCEEDED(rc) && st->version >= 1;
 }
 
+// FS's process from HEN, handed to the plugin: it can't ask HEN itself (sigcmd.h). Once a run.
+static void plugin_give_fs(void) {
+    static bool tried;
+    if (tried || plat_hen_protocol() < 14) return;
+    tried = true;
+    Service hen, p;
+    Handle fs = INVALID_HANDLE;
+    Result rc = hen_open(&hen);
+    if (R_SUCCEEDED(rc)) {
+        rc = serviceDispatch(&hen, HEN_GET_FILESYSTEM_PROCESS,
+            .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+            .out_handles = &fs);
+        serviceClose(&hen);
+    }
+    if (R_SUCCEEDED(rc) && !plugin_open(&p)) rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    if (R_SUCCEEDED(rc)) {
+        rc = serviceDispatch(&p, SIGCMD_GIVE_FS_PROCESS, .in_num_handles = 1, .in_handles = {fs});
+        serviceClose(&p);
+    }
+    if (fs != INVALID_HANDLE) svcCloseHandle(fs);
+    if (R_FAILED(rc)) app_log("ERROR signature plugin: FS's process not handed over: 0x%x", rc);
+    else app_log("signature plugin: FS's process handed over");
+}
+
 SigSource plat_signature_source(void) {
     plat_layeredfs();
     if (g_hen_patches) return SIGSRC_HEN;
     SigCmdStatus st = {0};
     if (!plugin_status(&st)) return SIGSRC_NONE;
     if (st.version < SIGCMD_VERSION) return SIGSRC_PLUGIN_OUTDATED;
-    return st.flags & SIGCMD_HAS_FS ? SIGSRC_PLUGIN : st.flags & SIGCMD_OLD_HEN ? SIGSRC_PLUGIN_OLD_HEN
-                                                                                : SIGSRC_PLUGIN_NO_FS;
+    if (!(st.flags & SIGCMD_HAS_FS)) {
+        plugin_give_fs();
+        if (!plugin_status(&st)) return SIGSRC_NONE;
+    }
+    if (st.flags & SIGCMD_HAS_FS) return SIGSRC_PLUGIN;
+    return plat_hen_protocol() < 14 ? SIGSRC_PLUGIN_OLD_HEN : SIGSRC_PLUGIN_NO_FS;
 }
 
 int plat_hen_protocol(void) {

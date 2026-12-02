@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "crypto.h"
+#include "nsp.h"
 #include "nup.h"
 #include "pkg.h"
 #include "stage.h"
@@ -375,6 +376,7 @@ bool nupkg_build(const char *nup_path, char *out_path, size_t outn, ProgressFn c
     uint32_t version = newest->version;
     if (!nup_exefs(n, newest, id, &x, err, errn)) goto done;
     nup_name(n, name, sizeof(name));
+    if (!name[0]) nsp_name_from_file(nup_path, name, sizeof(name));
     if (!name[0]) snprintf(name, sizeof(name), "%016llx", (unsigned long long)id);
     if (!stage_image(&x, x.game_npdm, x.game_npdm_size, &code, &code_size, err, errn)) goto done;
     stage_exefs_free(&x);

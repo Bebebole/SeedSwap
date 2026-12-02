@@ -2,16 +2,16 @@
 // SeedSwap's signature patch plugin for kaiHEN: SD:/kaihen/plugins/seedswap-sig.nso.
 //
 // kaiHEN starts it before HEN's homebrew can run and lists its service as "seedswap-sig" (sigcmd.h). It patches
-// FS through RO's private ro:dmnt session (libkaihen's kaihen/patch.h), which needs FS's process handle. From
-// kaiHEN 20261201.1 (HEN protocol 14) HEN gives it: a thread of the plugin asks (henGetFilesystemProcess) until
-// startup has given HEN the handle, so it works with every entry point. On 20261201 the Seedsow launcher sends
-// a copy instead (SIGCMD_GIVE_FS_PROCESS); the first one counts. The patches (sig.h) go in when FS's process
-// is there if SeedSwap's choice (SIGCMD_SETTING) is on, and SeedSwap turns them on or off with SIGCMD_SET.
+// FS through RO's private ro:dmnt session (libkaihen's kaihen/patch.h), which needs FS's process handle.
+// SeedSwap gives a copy each time it starts (SIGCMD_GIVE_FS_PROCESS), from HEN on kaiHEN 20261201.1 and newer;
+// on 20261201 the Seedsow launcher does. The first one counts. The plugin doesn't ask HEN itself: a homebrew
+// session comes through RO, which waits for HEN while HEN may be waiting for RO (at startup, during a launch,
+// while R is held), and then neither answers again. The patches (sig.h) go in when FS's process is there if
+// SeedSwap's choice (SIGCMD_SETTING) is on, and SeedSwap turns them on or off with SIGCMD_SET.
 // The plugin never exits: RO restores the patches of a session that closes.
 #include <stdio.h>
 #include <string.h>
 #include <switch.h>
-#include <kaihen.h>
 #include <kaihen/patch.h>
 #include <kaihen/plugin.h>
 
@@ -28,17 +28,10 @@ void __appExit(void) {}
 #define MAX_PATCHES 48   // SIG_SITES words and the programs' caves (24 in the known FS)
 #define MESSAGE_SIZE 0x100
 
-// Everything below is shared by the service (main thread) and the thread that asks HEN: g_lock guards it.
-static Mutex g_lock;
 static Service g_ro;
 static bool g_ro_open;
 static Result g_ro_result;
 static Handle g_fs = INVALID_HANDLE;
-// where FS's process came from, and how asking HEN for it went
-static enum { FS_NONE, FS_FROM_HEN, FS_FROM_LAUNCHER } g_fs_from;
-static enum { ASK_RUNNING, ASK_DONE, ASK_OLD_HEN, ASK_NO_THREAD } g_ask;
-static Result g_ask_result;   // HEN's last answer
-static u32 g_hen_protocol;
 static Sig g_sig;
 static bool g_located;
 static bool g_want;
@@ -127,23 +120,14 @@ static void write_sd(const char *path, const char *text) {
     fsFileClose(&f);
 }
 
-static const char *fs_text(void) {
-    if (g_fs_from == FS_FROM_HEN) return "from kaiHEN";
-    if (g_fs_from == FS_FROM_LAUNCHER) return "from the Seedsow launcher";
-    if (g_ask == ASK_RUNNING) return "not yet (kaiHEN is still starting)";
-    if (g_ask == ASK_OLD_HEN) return "no (needs kaiHEN 20261201.1 or newer)";
-    if (g_ask == ASK_NO_THREAD) return "no (the plugin couldn't start its thread)";
-    return "no";
-}
-
 static void write_status(void) {
     char t[640];
     snprintf(t, sizeof(t),
-             "seedswap-sig %d\nfs process: %s\nhen protocol: %u\nhen answer: 0x%x\nchoice: %s\nfound: 0x%x\n"
-             "on: 0x%x\ntext: 0x%lx +0x%lx\ncaves: %d\nro:dmnt: 0x%x\nresult: 0x%x\n%s%s",
-             SIGCMD_VERSION, fs_text(), g_hen_protocol, g_ask_result, g_want ? "on" : "off", g_sig.found,
-             g_sig.on, (unsigned long)g_sig.base, (unsigned long)g_sig.size, g_sig.ncaves, g_ro_result, g_result,
-             g_sig.why[0] ? g_sig.why : "", g_sig.why[0] ? "\n" : "");
+             "seedswap-sig %d\nfs process: %s\nchoice: %s\nfound: 0x%x\non: 0x%x\ntext: 0x%lx +0x%lx\ncaves: %d\n"
+             "ro:dmnt: 0x%x\nresult: 0x%x\n%s%s",
+             SIGCMD_VERSION, g_fs != INVALID_HANDLE ? "yes" : "not yet (open SeedSwap once after kaiHEN starts)",
+             g_want ? "on" : "off", g_sig.found, g_sig.on, (unsigned long)g_sig.base, (unsigned long)g_sig.size,
+             g_sig.ncaves, g_ro_result, g_result, g_sig.why[0] ? g_sig.why : "", g_sig.why[0] ? "\n" : "");
     write_sd(SIGCMD_STATUS_FILE, t);
 }
 
@@ -170,87 +154,24 @@ static Result apply(void) {
     return g_result;
 }
 
-// FS's process, from HEN or the launcher: the first one counts. *kept: the plugin keeps h (else the caller
-// closes it). Under g_lock.
-static Result take_fs(Handle h, int from, bool *kept) {
+// FS's process, from SeedSwap or the launcher: the first one counts. *kept: the plugin keeps h (else the caller
+// closes it).
+static Result take_fs(Handle h, bool *kept) {
     *kept = false;
     u64 program = 0;
     Result rc = svcGetInfo(&program, InfoType_ProgramId, h, 0);
     if (R_SUCCEEDED(rc) && program != FS_PROGRAM) rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
     if (R_FAILED(rc) || g_fs != INVALID_HANDLE) return rc;
     g_fs = h;
-    g_fs_from = from;
     *kept = true;
     return apply();
 }
 
-// ---- FS's process from HEN: kaiHEN 20261201.1 and newer (HEN protocol 14, homebrew command 27)
-#define HEN_FS_PROTOCOL 14
-#define ASK_FAST_TRIES 300   // every 100 ms for the first 30 s, then every second
-
-// One ask. *old: this HEN doesn't give it (older than protocol 14; the HEN of ouncebrew/kaihen#34 has another
-// command 27). Before startup has given HEN the handle it answers NotInitialized, and RO or HEN may not
-// answer at all yet.
-static Result ask_hen(Handle *out, bool *old) {
-    *out = INVALID_HANDLE;
-    *old = false;
-    Service ldr, hen;
-    Result rc = smGetService(&ldr, "ldr:ro");
-    if (R_FAILED(rc)) return rc;
-    rc = kaihenAttachProcess(&ldr);
-    if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ldr, &hen);
-    if (R_SUCCEEDED(rc)) {
-        HenStatus st = {0};
-        rc = henGetStatus(&hen, &st);
-        if (R_SUCCEEDED(rc)) {
-            mutexLock(&g_lock);
-            g_hen_protocol = st.protocol_version;
-            mutexUnlock(&g_lock);
-            if (st.protocol_version < HEN_FS_PROTOCOL) *old = true;
-            else rc = henGetFilesystemProcess(&hen, out);
-            if (rc == KAIHEN_RESULT_UNKNOWN_COMMAND) *old = true;
-        }
-        serviceClose(&hen);
-    }
-    serviceClose(&ldr);
-    return rc;
-}
-
-static void ask_thread(void *arg) {
-    (void)arg;
-    for (int tries = 0;; tries++) {
-        Handle h = INVALID_HANDLE;
-        bool old = false;
-        Result rc = ask_hen(&h, &old);
-        mutexLock(&g_lock);
-        g_ask_result = rc;
-        if (old) {
-            g_ask = g_fs != INVALID_HANDLE ? ASK_DONE : ASK_OLD_HEN;
-        } else if (R_SUCCEEDED(rc)) {
-            bool kept = false;
-            Result taken = take_fs(h, FS_FROM_HEN, &kept);
-            if (!kept) {
-                svcCloseHandle(h);
-                if (g_fs == INVALID_HANDLE) g_ask_result = taken;   // not FS's process
-            }
-            g_ask = ASK_DONE;
-        } else if (g_fs != INVALID_HANDLE) {
-            g_ask = ASK_DONE;   // the launcher gave it meanwhile
-        }
-        bool stop = g_ask != ASK_RUNNING;
-        if (stop) write_status();
-        mutexUnlock(&g_lock);
-        if (stop) return;
-        svcSleepThread(tries < ASK_FAST_TRIES ? 100000000LL : 1000000000LL);
-    }
-}
-
-// SIGCMD_GET_STATUS's answer. Under g_lock.
+// SIGCMD_GET_STATUS's answer
 static SigCmdStatus status_now(void) {
     SigCmdStatus st = {0};
     st.version = SIGCMD_VERSION;
-    st.flags = (g_fs != INVALID_HANDLE ? SIGCMD_HAS_FS : 0) | (g_want ? SIGCMD_WANTED : 0) |
-               (g_fs == INVALID_HANDLE && g_ask == ASK_OLD_HEN ? SIGCMD_OLD_HEN : 0);
+    st.flags = (g_fs != INVALID_HANDLE ? SIGCMD_HAS_FS : 0) | (g_want ? SIGCMD_WANTED : 0);
     st.found = g_sig.found;
     st.on = g_sig.on;
     st.result = g_result;
@@ -357,7 +278,6 @@ static void serve_session(int i) {
     size_t out = 0;
     bool request = r.valid && (r.hipc.meta.type == CmifCommandType_Request ||
                                r.hipc.meta.type == CmifCommandType_RequestWithContext);
-    mutexLock(&g_lock);
     if (request && r.command == SIGCMD_GET_STATUS) {
         st = status_now();
         out = sizeof(st);
@@ -370,10 +290,9 @@ static void serve_session(int i) {
         rc = apply();
     } else if (request && r.command == SIGCMD_GIVE_FS_PROCESS && r.hipc.meta.num_copy_handles == 1) {
         bool kept = false;
-        rc = take_fs(r.hipc.data.copy_handles[0], FS_FROM_LAUNCHER, &kept);
+        rc = take_fs(r.hipc.data.copy_handles[0], &kept);
         if (kept) keep = r.hipc.data.copy_handles[0];
     }
-    mutexUnlock(&g_lock);
     close_handles(&r, keep);
     write_reply(msg, rc, out ? &st : NULL, out, NULL, 0);
     if (send_reply(g_sessions[i]) == KERNELRESULT(ConnectionClosed)) close_session(i);
@@ -430,20 +349,6 @@ int main(void) {
     g_ro_open = R_SUCCEEDED(g_ro_result);
     write_status();
     svcSignalEvent(ready);
-    // HEN starts after the plugins are ready; the thread asks it for FS's process while this one serves
-    static Thread ask;
-    rc = threadCreate(&ask, ask_thread, NULL, NULL, 0x4000, 0x2c, -2);
-    if (R_SUCCEEDED(rc)) {
-        rc = threadStart(&ask);
-        if (R_FAILED(rc)) threadClose(&ask);
-    }
-    if (R_FAILED(rc)) {
-        mutexLock(&g_lock);
-        g_ask = ASK_NO_THREAD;
-        g_ask_result = rc;
-        write_status();
-        mutexUnlock(&g_lock);
-    }
     serve();
     return 0;
 }

@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// .nup dumps: a file-level dump an emulator made of a game: the base game's file tree and, when there is one, the
-// update's full tree (not differences), each with an exefs and a romfs folder; a file both trees hold is stored
-// once. No NCAs, no tickets, no control data, no keys needed. Layout (little endian):
+// .nup dumps (a55uka's NUP format, made by KaiDump on the console or nup pack on a PC): the base game's file tree
+// and, when there is one, the update's full tree (not differences), each with an exefs and a romfs folder; a file
+// both trees hold is stored once. No NCAs, no tickets, no keys needed. Layout (little endian):
 //   header 0x80: "NUP" 1, u16 0x80, u16 1, u32 table offset (0x80), u32 0, u64 table size, SHA-256 of the table,
 //     u64 where file data starts, u64 file size, u64 title count, 16 bytes of identity, zeros
 //   table: "TOC" 1, u32 titles, u32 folders, u32 0, u64 files, u64 names offset, u64 names size (in the table), u64 0
-//     titles, 0x40 each: u64 title ID, u32 root, exefs and romfs folder, u32 version, u32 kind (0 the game, 1 an
-//       update, 2 add-on content), u32 0, u64 offset and size of its record (u32 1, u32 NPDM size, main.npdm, then
-//       type-length-value fields: 5 = the game's name, 7 = SHA-256 of main, 8 = the tree's name)
-//     add-on content (a Switch 2 Edition upgrade pack, DLC) has no code: exefs folder 0xFFFFFFFF, and its record
-//       is the type-length-value fields alone
+//     titles, 0x40 each: u64 title ID, u32 root, exefs and romfs folder, u32 version, u8 kind (0 the game, 1 an
+//       update, 2 add-on content), u8 flags, u16 0, u32 0, u64 offset and u32 size of its record: fields of u16
+//       type, u16 0, u32 length and the value (1 = main.npdm, 2 = control.nacp, 4 = display version, 5 = the
+//       game's name, 7 = the build ID, 8 = the dump's name, 9 = names by language)
+//     add-on content (a Switch 2 Edition upgrade pack, DLC) has no code: exefs folder 0xFFFFFFFF
 //     folders, 0x18 each: u32 name offset and length, u32 first child and child count, u64 0
-//     files, 0x50 each: u32 name offset and length, u64 size, u64 offset in the dump, u64 stored size (= size),
-//       SHA-256, 16 zero bytes
+//     files, 0x50 each: u32 name offset and length, u64 size, u64 offset in the dump, u64 stored size, SHA-256 (of
+//       the file itself), u8 codec (0 stored as it is, 1 one zstd frame), 15 zero bytes
 //     children, u32 each: < folders = a folder, else a file (minus the folder count); a folder's children are
 //       [first, first + count)
 //     names (not terminated)
@@ -52,8 +52,11 @@ const NupTitle *nup_base(const Nup *n);     // the base game's tree; NULL when t
 const NupTitle *nup_newest(const Nup *n);   // the update's tree when there is one, else the base game's (or NULL)
 int nup_addon_count(const Nup *n);
 const NupTitle *nup_addon(const Nup *n, int i);
-// The game's name from the base game's record ("" when it has none).
+// The game's name from the base game's record, else another title's ("" when none has one).
 void nup_name(const Nup *n, char *out, size_t outn);
+// The name in one title's record: field 5, else a localized name (field 9: American, British, any English, the
+// first), else the names in its control data (field 2, pkg_nacp_names).
+void nup_record_name(const uint8_t *rec, uint64_t size, char *out, size_t outn);
 // The code files of a tree, each checked against its SHA-256; main.npdm must name program_id.
 bool nup_exefs(Nup *n, const NupTitle *t, uint64_t program_id, StageExefs *out, char *err, size_t errn);
 // The RomFS image of a tree's romfs folder: its size (for the free-space check), and the image written to path on

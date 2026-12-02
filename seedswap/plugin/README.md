@@ -3,9 +3,10 @@
 SeedSwap's signature patch plugin for kaiHEN 20261201.1 and newer. kaiHEN starts it from
 `SD:/kaihen/plugins/seedswap-sig.nso`; SeedSwap puts it there when Add to HOME needs it.
 
-It patches FS with libkaihen's `kaihen/patch.h`. That needs FS's process handle, which the plugin asks
-HEN for (`henGetFilesystemProcess`, kaiHEN 20261201.1 and newer), so it works with every way of starting
-kaiHEN.
+It patches FS with libkaihen's `kaihen/patch.h`. That needs FS's process handle. SeedSwap gets it from HEN
+(`henGetFilesystemProcess`, kaiHEN 20261201.1 and newer) and gives the plugin a copy each time it starts. The
+plugin doesn't ask HEN itself: that goes through RO, and RO and HEN can end up waiting for each other, which
+hangs the console. So after each kaiHEN start, open SeedSwap once before starting games from HOME.
 
 What it changes (found by bytes, `source/sig.c`):
 

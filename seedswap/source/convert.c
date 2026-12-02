@@ -150,6 +150,14 @@ static const PkgMeta *patch_of(const Dumps *d) {
     return NULL;
 }
 
+// A game's name when its dump gives none: the dump's file name, else the console's name for it, else its ID.
+static void name_fallback(char *name, size_t n, uint64_t program_id, const char *path) {
+    if (lib_name_ok(name)) return;
+    nsp_name_from_file(path, name, n);
+    if (!name[0]) snprintf(name, n, "%s", lib_console_name(program_id));
+    if (!name[0]) snprintf(name, n, "%016llx", (unsigned long long)program_id);
+}
+
 static int library_index(const Library *L, uint64_t program_id) {
     char id[24];
     snprintf(id, sizeof(id), "%016llx", (unsigned long long)program_id);
@@ -178,7 +186,7 @@ bool convert_plan(const Library *L, const char *base_path, const char *update_pa
         c->program_id = b->title_id;
         c->with_update = t->update;
         nup_name(d.nup, c->name, sizeof(c->name));
-        if (!c->name[0]) snprintf(c->name, sizeof(c->name), "%016llx", (unsigned long long)c->program_id);
+        name_fallback(c->name, sizeof(c->name), c->program_id, base_path);
         if (!nup_romfs_size(d.nup, t, &c->romfs_size, err, errn)) {
             dumps_close(&d);
             return false;
@@ -215,7 +223,8 @@ bool convert_plan(const Library *L, const char *base_path, const char *update_pa
             if (!plan->display_version[0]) snprintf(plan->display_version, sizeof(plan->display_version), "%s", ctl.display_version);
             snprintf(c->name, sizeof(c->name), "%s", ctl.name);
             pkg_control_free(&ctl);
-        } else snprintf(c->name, sizeof(c->name), "%016llx", (unsigned long long)c->program_id);
+        }
+        name_fallback(c->name, sizeof(c->name), c->program_id, c->index ? "" : base_path);
         for (size_t k = 0; k < sizeof(PROGRAM_NOTES) / sizeof(PROGRAM_NOTES[0]); k++)
             if (PROGRAM_NOTES[k].id == c->program_id) {
                 snprintf(c->name, sizeof(c->name), "%s", PROGRAM_NOTES[k].name);

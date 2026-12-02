@@ -349,6 +349,14 @@ static void reload(void) {
     int i = keep[0] ? find_game(keep) : -1;
     U.sel[TAB_LIBRARY] = i >= 0 ? i : (lib_active(&U.lib) >= 0 ? lib_active(&U.lib) : 0);
     U.nsp_count = nsp_scan(U.nsps, MAX_NSPS);
+    bool named = false;   // a dump whose file name gives no name: the console's name for the game
+    for (int i = 0; i < U.nsp_count; i++) {
+        NspInfo *n = &U.nsps[i];
+        if (n->name[0] || n->kind == NSP_DLC || !n->title_id) continue;
+        snprintf(n->name, sizeof(n->name), "%s", lib_console_name(nsp_base_id(n->title_id)));
+        named |= n->name[0] != 0;
+    }
+    if (named) nsp_sort(U.nsps, U.nsp_count);
     char own_keys[SS_PATH_MAX + 12];
     snprintf(own_keys, sizeof(own_keys), "%s/prod.keys", SS_ROOT);
     const char *KEYS[] = {"/switch/prod.keys", own_keys};
@@ -660,6 +668,12 @@ static const char *home_nup_blocker(uint64_t app) {
     return NULL;
 }
 
+// With SeedSwap's plugin, a game on HOME starts once SeedSwap has handed the plugin FS's process this boot.
+static const char *home_start_note(void) {
+    return plat_signature_source() == SIGSRC_HEN ? "It starts only while kaiHEN is running."
+        : "It starts only while kaiHEN is running. After each kaiHEN start, open SeedSwap once first.";
+}
+
 static float g_step_from, g_step_to;
 static bool step_progress(float frac, const char *text) {
     return home_progress(frac < 0 ? -1.0f : g_step_from + (g_step_to - g_step_from) * frac, text);
@@ -714,7 +728,7 @@ static void home_add_nup(void) {
     if (gi < 0) snprintf(err, sizeof(err), "The game isn't in the library.");
     ok = gi >= 0 && (L->games[gi].active || lib_switch(L, gi, progress_cb, err, sizeof(err)));
     reload();
-    if (ok) message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. It starts only while kaiHEN is running.", name);
+    if (ok) message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. %s", name, home_start_note());
     else message(C_WARN, "On HOME, not ready", "%s is on HOME, but its files couldn't be switched in: %s\n\nChoose it in "
                  "Hosts (-) and switch the game in.", name, err);
 out:
@@ -949,8 +963,8 @@ static void run_action(void) {
                                sizeof(err));
         plat_keep_awake(false);
         if (!ok) message(C_BAD, "Not added", "%s", err);
-        else message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. It starts only while kaiHEN is running.\n\n"
-                     "It has its own save there, separate from SeedSwap's.", res.name);
+        else message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. %s\n\nIt has its own save there, separate "
+                     "from SeedSwap's.", res.name, home_start_note());
         break;
     }
     case ACT_HOME_REMOVE: {

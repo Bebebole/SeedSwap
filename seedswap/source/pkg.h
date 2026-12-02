@@ -126,6 +126,11 @@ bool nca_section_read(Nca *n, const NcaSection *s, uint64_t off, void *buf, size
 
 // A root file of a small RomFS image in memory (the data level), or NULL.
 const uint8_t *pkg_romfs_file(const uint8_t *img, size_t size, const char *name, size_t *len);
+// The game's name and publisher in control.nacp: American English, else British English, else the first language
+// that has one. Since firmware 21.0 the names may be packed (byte 0x3215 = 1): a u16 size and 32 language entries
+// deflated without a zlib header. Returns the language's number, or -1 when it names nothing.
+#define NACP_TITLES_FORMAT 0x3215
+int pkg_nacp_names(const uint8_t *nacp, size_t len, char *name, size_t namen, char *publisher, size_t pubn);
 // control.nacp (0x4000 bytes) whose names a repacker made from a folder name ("DonkeyKongBananza", no publisher)
 bool pkg_name_made_up(const uint8_t *nacp);
 // that name with spaces between its words, NUL-terminated in out

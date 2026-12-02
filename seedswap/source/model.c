@@ -9,6 +9,8 @@
 
 #include "compat_words.h"
 #include "home.h"
+#include "nsp.h"
+#include "sigcmd.h"
 #include "stage.h"
 #include "users.h"
 
@@ -365,6 +367,15 @@ static void kaihen_text_update(void) {
     else if (name) snprintf(kai, sizeof(kai), "kaiHEN %s", name);
     else snprintf(kai, sizeof(kai), "kaiHEN%s", level >= 3 ? " 20261201 or newer" : "");
     const char *sig = "";
+    // a plugin already on the card becomes this build (before SIGCMD_VERSION 4 it could hang kaiHEN); kaiHEN
+    // starts the new one at its next start
+    static bool plugin_checked;
+    if (level >= 0 && !plugin_checked && vfs_stat(VFS_SD, SIGCMD_PLUGIN_FILE, NULL, NULL) == 0) {
+        plugin_checked = true;
+        int put = plat_signature_plugin_install();
+        if (put > 0) app_log("signature plugin: SD:" SIGCMD_PLUGIN_FILE " replaced with this build");
+        else if (put < 0) app_log("ERROR signature plugin: SD:" SIGCMD_PLUGIN_FILE " not replaced: %s", vfs_last_error());
+    }
     if (level >= 0) {
         SigSource src = plat_signature_source();
         int on = src == SIGSRC_HEN || src == SIGSRC_PLUGIN ? plat_signature_patches() : -1;
@@ -457,8 +468,11 @@ void lib_load(Library *L) {
                 g->journal_need = ini_get_i64(ini, "save_journal", 0);
                 free(ini);
             } else g->version_code = -1;
-            if (!g->name[0]) memcpy(g->name, g->id, strlen(g->id) + 1);  // id[24] fits name[128]
             if (!g->title_id && strlen(g->id) == 16) g->title_id = strtoull(g->id, NULL, 16);  // ids are program ids
+            if (!lib_name_ok(g->name)) {   // a dump without one, or names packed as SeedSwap did not read them yet
+                const char *console = g->title_id ? lib_console_name(g->title_id) : "";
+                snprintf(g->name, sizeof(g->name), "%s", console[0] ? console : g->id);
+            }
             int64_t rs = -1, es = -1;
             bool d = false;
             snprintf(p, sizeof(p), "%s/romfs.bin", dir);
@@ -834,6 +848,32 @@ bool lib_mods_apply(Library *L, int idx, const ModSet *set, ProgressFn cb, ModRe
     snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, g->id);
     snprintf(folder, sizeof(folder), "%s", h ? h->dir : gdir);
     return mods_apply(folder, gdir, g->title_id, set, cb, res, err, errn);
+}
+
+const char *lib_console_name(uint64_t id) {
+    static AppEntry *apps;
+    static int napps = -1;
+    if ((id & 0xfff) > 0x800) return "";   // DLC
+    if (napps < 0) {
+        apps = malloc(256 * sizeof(AppEntry));
+        napps = apps ? apps_list(apps, 256) : 0;
+        if (napps < 0) napps = 0;
+    }
+    for (int i = 0; i < napps; i++)
+        if (apps[i].id == (id & ~0xfffull) && apps[i].name[0]) return apps[i].name;
+    return "";
+}
+
+bool lib_name_ok(const char *s) {
+    if (!s[0] || nsp_name_is_id(s)) return false;
+    for (const uint8_t *p = (const uint8_t *)s; *p;) {
+        int more = *p < 0x80 ? 0 : (*p & 0xe0) == 0xc0 ? 1 : (*p & 0xf0) == 0xe0 ? 2 : (*p & 0xf8) == 0xf0 ? 3 : -1;
+        if (more < 0 || *p < 0x20 || *p == 0x7f) return false;
+        p++;
+        for (int k = 0; k < more; k++, p++)
+            if ((*p & 0xc0) != 0x80) return false;
+    }
+    return true;
 }
 
 int lib_kaihen_titles(const Library *L, KaihenTitle *out, int max) {

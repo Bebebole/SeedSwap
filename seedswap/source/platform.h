@@ -121,11 +121,12 @@ int apps_list(AppEntry *out, int max);
 int plat_layeredfs(void);
 // Where signature patches come from this boot (Add to HOME needs them): kaiHEN itself (the HEN of
 // ouncebrew/kaihen#34, its commands 27 and 28), or SeedSwap's plugin (plugin/, SD:/kaihen/plugins/
-// seedswap-sig.nso), which patches FS once it has FS's process: from HEN on kaiHEN 20261201.1 and newer, or
-// from the Seedsow launcher on 20261201. PLUGIN_OLD_HEN: the plugin runs but this kaiHEN is too old to give
-// it FS's process. PLUGIN_OUTDATED: an older build of the plugin runs (before SIGCMD_VERSION 3 its patch for
-// Loader doesn't let games start). The PC preview reads SEEDSWAP_SIG: hen, plugin, plugin-nofs, plugin-oldhen,
-// plugin-outdated or none; unset, hen at level 3 and none below.
+// seedswap-sig.nso), which patches FS once it has FS's process: SeedSwap hands it over from HEN here (kaiHEN
+// 20261201.1 and newer), the Seedsow launcher on 20261201. PLUGIN_OLD_HEN: the plugin runs but this kaiHEN is
+// too old to give FS's process. PLUGIN_OUTDATED: an older build of the plugin runs (before SIGCMD_VERSION 4 it
+// asked HEN itself, which could hang kaiHEN; before 3 its patch for Loader doesn't let games start). The PC
+// preview reads SEEDSWAP_SIG: hen, plugin, plugin-nofs, plugin-oldhen, plugin-outdated or none; unset, hen at
+// level 3 and none below.
 typedef enum {
     SIGSRC_NONE,
     SIGSRC_HEN,

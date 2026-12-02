@@ -10,6 +10,7 @@
 #include "compat/nsofile.h"
 #include "crypto.h"
 #include "hosts.h"
+#include "nsp.h"
 #include "nup.h"
 #include "pkg.h"
 #include "stage.h"
@@ -110,8 +111,8 @@ static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size
 
 // Games on HOME need signature patches: FS then opens an NCA whose header fails its signature check, and a
 // Switch 2 game dumped in the Switch 1 format with the content attributes Switch 2 content has. They come from
-// the HEN of ouncebrew/kaihen#34, or from SeedSwap's plugin (plat_signature_source). The plugin gets FS's process
-// from HEN on kaiHEN 20261201.1 and newer, whatever started kaiHEN, or from the Seedsow launcher on 20261201.
+// the HEN of ouncebrew/kaihen#34, or from SeedSwap's plugin (plat_signature_source). SeedSwap hands the plugin
+// FS's process from HEN when it starts (kaiHEN 20261201.1 and newer); on 20261201 the Seedsow launcher does.
 // SeedSwap puts the plugin on the SD card here when it isn't there or is another build; kaiHEN starts it at its
 // next start.
 static bool patches_ready(char *err, size_t errn) {
@@ -139,7 +140,7 @@ static bool patches_ready(char *err, size_t errn) {
         snprintf(err, errn, "A new build of SeedSwap's signature patch plugin is on the SD card. Restart the "
                  "console to start it.");
     else if (src == SIGSRC_PLUGIN_NO_FS && !put)
-        snprintf(err, errn, "SeedSwap's signature patch plugin couldn't get FS's process from kaiHEN. Restart the "
+        snprintf(err, errn, "SeedSwap couldn't hand FS's process to its signature patch plugin. Restart the "
                  "console. If it happens again, see SD:" SIGCMD_STATUS_FILE ".");
     else
         snprintf(err, errn, "Games on HOME need SeedSwap's signature patch plugin. It's on the SD card now: "
@@ -331,6 +332,7 @@ static bool job_open(const char *base_path, const char *update_path, const char 
         snprintf(in->display_version, sizeof(in->display_version), "%s", ctl.display_version);
         pkg_control_free(&ctl);
     }
+    if (!in->name[0]) nsp_name_from_file(base_path, in->name, sizeof(in->name));
     if (!in->name[0]) snprintf(in->name, sizeof(in->name), "%016llx", (unsigned long long)app->title_id);
     for (int i = 0; i < j->item_count; i++) {
         const Item *it = &j->items[i];

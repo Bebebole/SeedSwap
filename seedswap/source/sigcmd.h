@@ -7,9 +7,10 @@
 
 #define SIGCMD_PLUGIN_NAME "seedswap-sig"
 #define SIGCMD_PLUGIN_FILE "/kaihen/plugins/seedswap-sig.nso"
-#define SIGCMD_VERSION 3   // 2: the plugin asks HEN for FS's process (kaiHEN 20261201.1), SIGCMD_OLD_HEN;
+#define SIGCMD_VERSION 4   // 2: the plugin asks HEN for FS's process (kaiHEN 20261201.1), SIGCMD_OLD_HEN;
                            // 3: SIGCMD_CODEINFO (2's bit 3 only cleared the code verification flag, which
-                           // retail Loader doesn't accept)
+                           // retail Loader doesn't accept); 4: SeedSwap gives FS's process (2 and 3 asked HEN
+                           // through RO, which could hang kaiHEN)
 // "on" or "off": what the plugin applies once it has FS's process. SeedSwap's choice, kept across restarts.
 #define SIGCMD_SETTING "/kaihen/config/seedswap-sig.txt"
 // What the plugin last did, for people: one line per field.
@@ -18,8 +19,8 @@
 enum {
     SIGCMD_GET_STATUS = 0,        // out SigCmdStatus
     SIGCMD_SET = 1,               // in u32 on (0 or 1): keeps the choice, applies it when FS's process is there
-    SIGCMD_GIVE_FS_PROCESS = 2,   // a copy of FS's process handle: the Seedsow launcher sends it after kaiHEN starts,
-                                  // for kaiHEN 20261201, whose HEN doesn't give it (20261201.1 and newer do)
+    SIGCMD_GIVE_FS_PROCESS = 2,   // a copy of FS's process handle: SeedSwap sends it when it starts (HEN gives it
+                                  // on kaiHEN 20261201.1 and newer), the Seedsow launcher after kaiHEN 20261201 starts
 };
 
 // The plugin's features (its sig.h SIG_*), in SigCmdStatus found and on.
@@ -34,9 +35,8 @@ enum {
 };
 
 enum {
-    SIGCMD_HAS_FS = 1 << 0,       // the plugin has FS's process (from HEN, or the launcher gave it)
+    SIGCMD_HAS_FS = 1 << 0,       // the plugin has FS's process
     SIGCMD_WANTED = 1 << 1,       // the kept choice is on
-    SIGCMD_OLD_HEN = 1 << 2,      // no FS process: this kaiHEN is older than 20261201.1 and no launcher gave it
 };
 
 typedef struct {

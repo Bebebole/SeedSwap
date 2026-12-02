@@ -156,6 +156,11 @@ typedef struct {
     char name[64], dir[64], rec[64];
 } KaihenTitle;
 int lib_kaihen_titles(const Library *L, KaihenTitle *out, int max);
+// The console's own name for a game, an update or one of its programs (from the game's record), "" when it has
+// none. The console's list is read once a run.
+const char *lib_console_name(uint64_t id);
+// A name to show: valid UTF-8 text, not only a title ID.
+bool lib_name_ok(const char *name);
 const char *lib_kaihen_blocker(const Library *L, const KaihenTitle *t);
 // A game in its own host (the host is the game itself, e.g. one added to HOME): its save stays where it is,
 // and Nintendo's patches come from the console at launch, not from SeedSwap.

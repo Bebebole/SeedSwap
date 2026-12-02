@@ -206,41 +206,57 @@ static bool word_char(uint8_t c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
-static bool path_mount_name(const NsoImage *main, char *out, size_t n) {
+// A character of a string: one byte, or a UTF-16 unit (wide) below 0x80.
+static int char_at(const uint8_t *img, const uint8_t *end, const uint8_t *p, bool wide) {
+    if (p < img || p >= end || (wide && end - p < 2)) return -1;
+    return wide ? (p[1] ? -1 : p[0]) : p[0];
+}
+
+// A name used in paths ("rom:/...") that is also a string of its own ("rom"): the mount name of a game that forms
+// it at run time. Returns how many such names there are (2: more than one), the name in out when there is one.
+// wide: in UTF-16 strings, as HashLink (Haxe) games keep their text (Dead Cells: "data:/" and "data").
+static int path_mount_name(const NsoImage *main, bool wide, char *out, size_t n) {
     static const char *const OTHERS[] = {"save", "sd", "sdmc", "cache", "temp", "tmp", "bcat", "host", "aoc",
                                          "addcont", "cont", "http", "https", "ftp", "file", "mms"};
     const uint8_t *img = main->image, *end = img + main->image_size;
+    const size_t u = wide ? 2 : 1;
     int found = 0;
-    for (const uint8_t *p = img; end - p >= 3;) {
+    for (const uint8_t *p = img; end - p >= (ptrdiff_t)(3 * u);) {
         const uint8_t *hit = memchr(p, ':', (size_t)(end - p));
-        if (!hit || end - hit < 2) break;
+        if (!hit || end - hit < (ptrdiff_t)(2 * u)) break;
         p = hit + 1;
-        if (hit[1] != '/') continue;
+        if ((wide && (hit - img) % 2) || char_at(img, end, hit, wide) != ':' || char_at(img, end, hit + u, wide) != '/')
+            continue;
         const uint8_t *start = hit;
-        while (start > img && word_char(start[-1]) && hit - start < 16) start--;
-        size_t len = (size_t)(hit - start);
-        if (len < 2 || len >= n || (start > img && word_char(start[-1]))) continue;
+        while (char_at(img, end, start - u, wide) >= 0 && word_char((uint8_t)char_at(img, end, start - u, wide)) &&
+               (size_t)(hit - start) / u < 16)
+            start -= u;
+        size_t len = (size_t)(hit - start) / u;
+        int before = char_at(img, end, start - u, wide);
+        if (len < 2 || len >= n || (before >= 0 && word_char((uint8_t)before))) continue;
+        char word[17];
+        for (size_t i = 0; i < len; i++) word[i] = (char)start[i * u];
+        word[len] = 0;
         bool other = false;
         for (size_t k = 0; k < sizeof(OTHERS) / sizeof(*OTHERS) && !other; k++)
-            other = strlen(OTHERS[k]) == len && !strncasecmp(OTHERS[k], (const char *)start, len);
-        if (other || (found && strlen(out) == len && !memcmp(out, start, len))) continue;
-        uint8_t alone[18];
-        alone[0] = 0;
-        memcpy(alone + 1, start, len);
-        alone[len + 1] = 0;
+            other = !strcasecmp(OTHERS[k], word);
+        if (other || (found && !strcmp(out, word))) continue;
+        uint8_t alone[36];   // the word between two zero characters
+        size_t alen = (len + 2) * u;
+        memset(alone, 0, sizeof(alone));
+        for (size_t i = 0; i < len; i++) alone[(i + 1) * u] = (uint8_t)word[i];
         bool standalone = false;
-        for (const uint8_t *q = img; !standalone && end - q >= (ptrdiff_t)len + 2;) {
-            const uint8_t *z = memchr(q, start[0], (size_t)(end - q));
-            if (!z || end - z < (ptrdiff_t)len + 1) break;
-            standalone = z > img && !memcmp(z - 1, alone, len + 2);
+        for (const uint8_t *q = img + u; !standalone && end - q >= (ptrdiff_t)(alen - u);) {
+            const uint8_t *z = memchr(q, word[0], (size_t)(end - q));
+            if (!z || end - z < (ptrdiff_t)(alen - u)) break;
+            standalone = z - u >= img && (!wide || (z - img) % 2 == 0) && !memcmp(z - u, alone, alen);
             q = z + 1;
         }
         if (!standalone) continue;
-        if (found++) return false;
-        memcpy(out, start, len);
-        out[len] = 0;
+        if (found++) return 2;
+        snprintf(out, n, "%s", word);
     }
-    return found == 1;
+    return found;
 }
 
 static const char *LOAD_MODULE = "_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi";
@@ -327,9 +343,10 @@ bool aoc_locate(const NsoImage *sdk, const NsoImage *main, AocSites *out, char *
     if (unnamed) {
         char name[32];
         if (!nrr_mount_name(main, name, sizeof(name))) {
+            int paths = found ? 1 : path_mount_name(main, false, name, sizeof(name));
             if (found)
                 snprintf(name, sizeof(name), "%s", out->mount_name);
-            else if (!path_mount_name(main, name, sizeof(name))) {
+            else if (paths != 1 && (paths || path_mount_name(main, true, name, sizeof(name)) != 1)) {
                 snprintf(err, errn, "The game's RomFS mount at main+0x%x does not form its name the expected way.",
                          first_unnamed);
                 return false;

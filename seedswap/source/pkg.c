@@ -8,6 +8,7 @@
 
 #include "compat/nsofile.h"
 #include "crypto.h"
+#include "stb_cfg.h"
 
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
@@ -654,9 +655,49 @@ const uint8_t *pkg_romfs_file(const uint8_t *img, size_t size, const char *name,
     return romfs_file(img, size, name, len);
 }
 
+static void text_copy(char *out, size_t outn, const char *in, size_t len) {
+    size_t k = strnlen(in, len);
+    if (k >= outn) k = outn - 1;
+    memcpy(out, in, k);
+    out[k] = 0;
+    for (size_t i = 0; i < k; i++)
+        if ((uint8_t)out[i] < 0x20 || out[i] == 0x7f) out[i] = ' ';
+    while (k && out[k - 1] == ' ') out[--k] = 0;
+}
+
+int pkg_nacp_names(const uint8_t *nacp, size_t len, char *name, size_t namen, char *publisher, size_t pubn) {
+    if (namen) name[0] = 0;
+    if (pubn) publisher[0] = 0;
+    if (len < 0x4000) return -1;
+    const uint8_t *e = nacp;
+    uint8_t *unpacked = NULL;
+    int count = 16;
+    if (nacp[NACP_TITLES_FORMAT] == 1) {
+        int packed = nacp[0] | nacp[1] << 8;
+        if (packed > 0x2ffe || !(unpacked = calloc(32, 0x300))) return -1;
+        int got = stbi_zlib_decode_noheader_buffer((char *)unpacked, 32 * 0x300, (const char *)nacp + 2, packed);
+        if (got < 0x300) {
+            free(unpacked);
+            return -1;
+        }
+        e = unpacked;
+        count = got / 0x300;
+    }
+    int lang = e[0] ? 0 : count > 1 && e[0x300] ? 1 : -1;
+    for (int i = 0; lang < 0 && i < count; i++)
+        if (e[i * 0x300]) lang = i;
+    if (lang >= 0) {
+        if (namen) text_copy(name, namen, (const char *)e + lang * 0x300, 0x200);
+        if (pubn) text_copy(publisher, pubn, (const char *)e + lang * 0x300 + 0x200, 0x100);
+    }
+    free(unpacked);
+    return lang;
+}
+
 // Control data a repacker made up (NSP Box: "original control not preserved") names the game after its folder
 // in every language, "DonkeyKongBananza", with no publisher. A real game always has a publisher.
 bool pkg_name_made_up(const uint8_t *nacp) {
+    if (nacp[NACP_TITLES_FORMAT] == 1) return false;
     bool any = false;
     for (int i = 0; i < 16; i++) {
         const char *e = (const char *)nacp + i * 0x300;
@@ -719,16 +760,13 @@ static bool read_control(Pkg *p, int entry, PkgControl *out) {
         return false;
     }
     memset(out, 0, sizeof(*out));
-    int lang = -1;
-    for (int i = 0; i < 16; i++)
-        if (nacp[i * 0x300] && (lang < 0 || i == 0)) lang = i;
+    int lang = pkg_nacp_names(nacp, nacp_len, out->name, sizeof(out->name), out->publisher, sizeof(out->publisher));
     if (lang < 0) {
         free(img);
         return false;
     }
-    snprintf(out->name, sizeof(out->name), "%.*s", 0x200, (const char *)nacp + lang * 0x300);
     if (pkg_name_made_up(nacp)) pkg_name_words((const char *)nacp + lang * 0x300, 0x200, out->name, sizeof(out->name));
-    snprintf(out->publisher, sizeof(out->publisher), "%.*s", 0x100, (const char *)nacp + lang * 0x300 + 0x200);
+    if (lang >= 16) lang = 0;
     snprintf(out->display_version, sizeof(out->display_version), "%.*s", 0x10, (const char *)nacp + 0x3060);
     out->add_on_base_id = rd64(nacp + 0x3070);
     out->save_user = rd64(nacp + 0x3080);

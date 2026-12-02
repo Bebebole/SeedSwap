@@ -5,13 +5,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <zstd.h>
 
 #include "crypto.h"
+#include "pkg.h"
 #include "platform.h"
 #include "wb.h"
 
 #define NONE 0xFFFFFFFFu
 #define CHUNK (4u * 1024 * 1024)
+#define ZIN (1u * 1024 * 1024)
+#define META_MAX (32u * 1024 * 1024)
+#define CODEC_RAW 0
+#define CODEC_ZSTD 1
 #define TABLE_MAX (512ull * 1024 * 1024)
 #define MAX_TITLES 8
 #define MAX_ENTRIES (1u << 26)
@@ -50,6 +56,8 @@ struct Nup {
     // a read cache for the many small files
     uint8_t *cache;
     uint64_t cache_at, cache_len;
+    ZSTD_DCtx *dctx;   // files stored as zstd frames
+    uint8_t *zin;
 };
 
 bool nup_is_name(const char *path) {
@@ -103,6 +111,8 @@ void nup_close(Nup *n) {
     if (!n) return;
     free(n->toc);
     free(n->cache);
+    ZSTD_freeDCtx(n->dctx);
+    free(n->zin);
     free(n);
 }
 
@@ -171,10 +181,15 @@ Nup *nup_open(NupReadFn read, void *user, uint64_t size, char *err, size_t errn)
     }
     for (uint64_t i = 0; i < n->nfiles; i++) {
         const uint8_t *e = file_at(n, i);
-        uint64_t fsize = rd64(e + 8), off = rd64(e + 16);
-        if (!name_ok(n, e) || rd64(e + 24) != fsize || off > size || fsize > size - off) {
-            fail(err, errn, rd64(e + 24) != fsize ? "The .nup stores files packed, which SeedSwap does not read."
-                                                  : "A file entry in the .nup is damaged or points outside the file.");
+        uint64_t fsize = rd64(e + 8), off = rd64(e + 16), stored = rd64(e + 24);
+        uint8_t codec = e[0x40];
+        if (codec > CODEC_ZSTD) {
+            snprintf(err, errn, "The .nup packs files in a way SeedSwap does not read (codec %u).", codec);
+            goto bad;
+        }
+        if (!name_ok(n, e) || (codec == CODEC_RAW ? stored != fsize : !stored || !fsize) || off > size ||
+            stored > size - off) {
+            fail(err, errn, "A file entry in the .nup is damaged or points outside the file.");
             goto bad;
         }
     }
@@ -199,7 +214,7 @@ Nup *nup_open(NupReadFn read, void *user, uint64_t size, char *err, size_t errn)
         x->exefs = rd32(r + 12);
         x->romfs = rd32(r + 16);
         x->version = rd32(r + 20);
-        uint32_t kind = rd32(r + 24);
+        uint8_t kind = r[24];   // then a byte of flags: 1 = an update without its game
         x->update = kind == 1;
         x->addon = kind == 2;
         if (kind > 2) {
@@ -208,10 +223,10 @@ Nup *nup_open(NupReadFn read, void *user, uint64_t size, char *err, size_t errn)
             goto bad;
         }
         n->blob_off[i] = rd64(r + 32);
-        n->blob_size[i] = rd64(r + 40);
+        n->blob_size[i] = rd32(r + 40);
         bool no_code = x->addon && x->exefs == NUP_NONE;   // add-on content has no code
         if (x->root >= n->ndirs || (!no_code && x->exefs >= n->ndirs) || x->romfs >= n->ndirs || parents[x->root] ||
-            n->blob_off[i] > size || n->blob_size[i] > size - n->blob_off[i] || n->blob_size[i] > 1024 * 1024) {
+            n->blob_off[i] > size || n->blob_size[i] > size - n->blob_off[i] || n->blob_size[i] > META_MAX) {
             tree = false;
             break;
         }
@@ -238,7 +253,8 @@ Nup *nup_open(NupReadFn read, void *user, uint64_t size, char *err, size_t errn)
     for (int i = 0; i < n->count; i++)
         if (!n->titles[i].update && !n->titles[i].addon && (n->titles[i].title_id & 0xfff) == 0 && n->base < 0) n->base = i;
     if (n->base < 0 && !nup_addon_count(n)) {
-        fail(err, errn, "The .nup holds no base game.");
+        fail(err, errn, n->titles[0].update ? "The .nup holds an update without its game. Use a .nup with the game in it."
+                                            : "The .nup holds no base game.");
         goto bad;
     }
     n->newest = n->base;
@@ -276,33 +292,108 @@ void nup_set_reader(Nup *n, NupReadFn read, void *user) {
     n->cache_len = 0;
 }
 
-void nup_name(const Nup *n, char *out, size_t outn) {
-    out[0] = 0;
-    if (n->base < 0) return;
-    uint64_t size = n->blob_size[n->base];
-    uint8_t *b = size >= 8 ? malloc((size_t)size) : NULL;
-    if (!b || n->read(n->user, n->blob_off[n->base], b, (size_t)size)) {
-        free(b);
-        return;
-    }
-    // u32 1, u32 NPDM size, the NPDM, then type-length-value fields
-    for (uint64_t at = 8 + (uint64_t)rd32(b + 4); at + 8 <= size;) {
-        uint32_t type = rd32(b + at), len = rd32(b + at + 4);
-        if (len > size - at - 8) break;
-        if (type == 5 && len) {
-            size_t k = len < outn ? len : outn - 1;
-            memcpy(out, b + at + 8, k);
-            out[k] = 0;
-            for (size_t i = 0; i < k; i++)
-                if ((uint8_t)out[i] < 0x20) out[i] = ' ';
-            break;
+// A field of a record: u16 type, u16 0, u32 length, the value.
+static const uint8_t *field(const uint8_t *b, uint64_t size, uint16_t type, uint32_t *len) {
+    for (uint64_t at = 0; at + 8 <= size;) {
+        uint32_t l = rd32(b + at + 4);
+        if (l > size - at - 8) break;
+        if ((b[at] | b[at + 1] << 8) == type && l) {
+            *len = l;
+            return b + at + 8;
         }
-        at += 8 + (uint64_t)len;
+        at += 8 + (uint64_t)l;
     }
+    return NULL;
+}
+
+static void text_of(const uint8_t *s, size_t len, char *out, size_t outn) {
+    size_t k = 0;
+    for (size_t i = 0; i < len && s[i] && k + 1 < outn; i++) out[k++] = s[i] < 0x20 || s[i] == 0x7f ? ' ' : (char)s[i];
+    while (k && out[k - 1] == ' ') k--;
+    out[k] = 0;
+}
+
+// The name in localized names (u8 tag length, the tag, u32 length, the name): American, then British, then any
+// English, then the first.
+static void localized(const uint8_t *v, uint32_t len, char *out, size_t outn) {
+    static const char *const want[] = {"en-us", "en-gb", "en"};
+    const uint8_t *best = NULL;
+    uint32_t best_len = 0;
+    int rank = 4;
+    for (uint32_t at = 0; at < len;) {
+        uint32_t tl = v[at];
+        if (at + 1 + tl + 4 > len) break;
+        const char *tag = (const char *)v + at + 1;
+        uint32_t nl = rd32(v + at + 1 + tl);
+        const uint8_t *s = v + at + 1 + tl + 4;
+        if (nl > len - (at + 1 + tl + 4)) break;
+        int r = 3;
+        for (int k = 0; k < 3; k++)
+            if ((tl == strlen(want[k]) || (k == 2 && tl > 2 && tag[2] == '-')) && !strncasecmp(tag, want[k], strlen(want[k]))) {
+                r = k;
+                break;
+            }
+        if (nl && r < rank) {
+            rank = r;
+            best = s;
+            best_len = nl;
+        }
+        at += 1 + tl + 4 + nl;
+    }
+    if (best) text_of(best, best_len, out, outn);
+}
+
+void nup_record_name(const uint8_t *b, uint64_t size, char *out, size_t outn) {
+    uint32_t len = 0;
+    const uint8_t *v;
+    out[0] = 0;
+    if ((v = field(b, size, 5, &len))) text_of(v, len, out, outn);
+    if (!out[0] && (v = field(b, size, 9, &len))) localized(v, len, out, outn);
+    if (!out[0] && (v = field(b, size, 2, &len))) pkg_nacp_names(v, len, out, outn, NULL, 0);
+}
+
+static void name_in(const Nup *n, int i, char *out, size_t outn) {
+    uint64_t size = n->blob_size[i];
+    uint8_t *b = size >= 8 ? malloc((size_t)size) : NULL;
+    if (b && !n->read(n->user, n->blob_off[i], b, (size_t)size)) nup_record_name(b, size, out, outn);
     free(b);
 }
 
+void nup_name(const Nup *n, char *out, size_t outn) {
+    out[0] = 0;
+    if (n->base >= 0) name_in(n, n->base, out, outn);
+    if (n->newest >= 0 && !out[0]) name_in(n, n->newest, out, outn);
+    for (int i = 0; i < n->count && !out[0]; i++) name_in(n, i, out, outn);
+}
+
 // ---- the code
+
+static bool dctx_ready(Nup *n) { return n->dctx || (n->dctx = ZSTD_createDCtx()); }
+
+// A frame that needs more memory than there is (or a window over zstd's default limit, 128 MiB).
+static bool zstd_memory(size_t r) {
+    return ZSTD_getErrorCode(r) == ZSTD_error_memory_allocation || ZSTD_getErrorCode(r) == ZSTD_error_frameParameter_windowTooLarge;
+}
+
+enum { GOT_OK, GOT_READ, GOT_DAMAGED, GOT_NOMEM };
+
+// A whole file into out (its size), a zstd frame unpacked; not checked against its SHA-256 here.
+static int file_read(Nup *n, const uint8_t *e, uint8_t *out) {
+    uint64_t size = rd64(e + 8), stored = rd64(e + 24);
+    if (e[0x40] == CODEC_RAW) return n->read(n->user, rd64(e + 16), out, (size_t)size) ? GOT_READ : GOT_OK;
+    uint8_t *z = malloc((size_t)stored);
+    if (!z || !dctx_ready(n)) {
+        free(z);
+        return GOT_NOMEM;
+    }
+    int r = GOT_READ;
+    if (!n->read(n->user, rd64(e + 16), z, (size_t)stored)) {
+        size_t got = ZSTD_decompressDCtx(n->dctx, out, (size_t)size, z, (size_t)stored);
+        r = ZSTD_isError(got) ? (zstd_memory(got) ? GOT_NOMEM : GOT_DAMAGED) : got == size ? GOT_OK : GOT_DAMAGED;
+    }
+    free(z);
+    return r;
+}
 
 bool nup_exefs(Nup *n, const NupTitle *t, uint64_t program_id, StageExefs *out, char *err, size_t errn) {
     memset(out, 0, sizeof(*out));
@@ -325,9 +416,14 @@ bool nup_exefs(Nup *n, const NupTitle *t, uint64_t program_id, StageExefs *out, 
         }
         name_of(n, e, name, sizeof(name));
         uint8_t *data = malloc(size ? (size_t)size : 1), digest[32];
-        if (!data || n->read(n->user, rd64(e + 16), data, (size_t)size)) {
+        int got = data ? file_read(n, e, data) : GOT_NOMEM;
+        if (got != GOT_OK) {
             free(data);
-            snprintf(why, sizeof(why), "The game's %s could not be read from the .nup.", name);
+            snprintf(why, sizeof(why),
+                     got == GOT_NOMEM   ? "Not enough memory to read the game's %s from the .nup."
+                     : got == GOT_READ ? "The game's %s could not be read from the .nup."
+                                       : "The game's %s in the .nup does not unpack: the dump is damaged.",
+                     name);
             ok = false;
             break;
         }
@@ -612,6 +708,40 @@ static bool put(Writer *w, uint64_t off, const void *buf, size_t len) {
     return w->write(w->user, w->to + off, buf, len) == 0;
 }
 
+enum { PUT_OK, PUT_READ, PUT_WRITE, PUT_DAMAGED, PUT_NOMEM, PUT_STOPPED };
+
+static int unpack_error(size_t r) { return zstd_memory(r) ? PUT_NOMEM : PUT_DAMAGED; }
+
+// A big file stored as a zstd frame, unpacked through obuf (CHUNK bytes) into the image at dst.
+static int put_packed(Nup *n, const uint8_t *e, Writer *w, uint64_t dst, uint8_t *obuf, FastSha256 *h, Progress *pr,
+                      uint64_t copied, uint64_t total) {
+    uint64_t size = rd64(e + 8), src = rd64(e + 16), stored = rd64(e + 24), in_at = 0, out_at = 0;
+    if (!n->zin && !(n->zin = malloc(ZIN))) return PUT_NOMEM;
+    ZSTD_DCtx_reset(n->dctx, ZSTD_reset_session_only);
+    ZSTD_inBuffer in = {n->zin, 0, 0};
+    while (out_at < size) {
+        if (in.pos == in.size) {
+            if (in_at == stored) return PUT_DAMAGED;   // the frame ends before the file does
+            size_t len = stored - in_at < ZIN ? (size_t)(stored - in_at) : ZIN;
+            if (!rd(n, src + in_at, n->zin, len)) return PUT_READ;
+            in_at += len;
+            in.size = len;
+            in.pos = 0;
+        }
+        ZSTD_outBuffer out = {obuf, size - out_at < CHUNK ? (size_t)(size - out_at) : CHUNK, 0};
+        size_t r = ZSTD_decompressStream(n->dctx, &out, &in);
+        if (ZSTD_isError(r)) return unpack_error(r);
+        if (out.pos) {
+            fsha256_update(h, obuf, out.pos);
+            if (!put(w, dst + out_at, obuf, out.pos)) return PUT_WRITE;
+            out_at += out.pos;
+            if (!tick(pr, out.pos, "Copying the game data", copied + out_at, total)) return PUT_STOPPED;
+        }
+        if (!r && out_at < size) return PUT_DAMAGED;
+    }
+    return PUT_OK;
+}
+
 // The image through w, front to back: the header, the data (in the order it lies in the .nup; alignment gaps
 // zero), then the tables. Every file is checked against its SHA-256 as it is read.
 static bool write_image(Nup *n, const Build *b, uint8_t *wbuf, uint8_t *rbuf, Writer *w, Progress *pr, char *err,
@@ -619,12 +749,15 @@ static bool write_image(Nup *n, const Build *b, uint8_t *wbuf, uint8_t *rbuf, Wr
     uint64_t data_end = DATA_START + b->data_size;
     memcpy(wbuf, b->header, DATA_START);
     uint64_t wat = 0, wlen = DATA_START, copied = 0;   // wbuf holds the image's bytes [wat, wat + wlen)
+    const uint8_t *e = NULL;
     for (uint32_t k = 0; k < b->nu; k++) {
         uint32_t i = b->order[k];
-        const uint8_t *e = file_at(n, b->file[i]);
-        uint64_t size = rd64(e + 8), src = rd64(e + 16), dst = DATA_START + b->file_off[i];
+        e = file_at(n, b->file[i]);
+        uint64_t size = rd64(e + 8), src = rd64(e + 16), stored = rd64(e + 24), dst = DATA_START + b->file_off[i];
         uint64_t gap = dst - (wat + wlen);
-        bool big = size > CHUNK / 2;
+        bool packed = e[0x40] == CODEC_ZSTD;
+        bool big = size > CHUNK / 2 || (packed && stored > CHUNK);
+        if (packed && !dctx_ready(n)) goto nomem;
         if (wlen + gap + (big ? 0 : size) > CHUNK) {
             if (!put(w, wat, wbuf, (size_t)wlen)) goto write_failed;
             wat += wlen;
@@ -635,18 +768,31 @@ static bool write_image(Nup *n, const Build *b, uint8_t *wbuf, uint8_t *rbuf, Wr
         FastSha256 h;
         fsha256_init(&h);
         if (!big) {
-            if (!rd(n, src, wbuf + wlen, (size_t)size)) goto read_failed;
+            if (!rd(n, src, packed ? rbuf : wbuf + wlen, (size_t)(packed ? stored : size))) goto read_failed;
+            if (packed) {
+                size_t got = ZSTD_decompressDCtx(n->dctx, wbuf + wlen, (size_t)size, rbuf, (size_t)stored);
+                if (ZSTD_isError(got) && unpack_error(got) == PUT_NOMEM) goto nomem;
+                if (ZSTD_isError(got) || got != size) goto unpack_failed;
+            }
             fsha256_update(&h, wbuf + wlen, (size_t)size);
             wlen += size;
         } else {
             if (wlen && !put(w, wat, wbuf, (size_t)wlen)) goto write_failed;
-            for (uint64_t at = 0; at < size;) {
+            for (uint64_t at = 0; !packed && at < size;) {
                 size_t len = size - at < CHUNK ? (size_t)(size - at) : CHUNK;
                 if (!rd(n, src + at, rbuf, len)) goto read_failed;
                 fsha256_update(&h, rbuf, len);
                 if (!put(w, dst + at, rbuf, len)) goto write_failed;
                 at += len;
                 if (!tick(pr, len, "Copying the game data", copied + at, b->data_size)) goto stopped;
+            }
+            switch (packed ? put_packed(n, e, w, dst, rbuf, &h, pr, copied, b->data_size) : PUT_OK) {
+            case PUT_OK: break;
+            case PUT_READ: goto read_failed;
+            case PUT_WRITE: goto write_failed;
+            case PUT_NOMEM: goto nomem;
+            case PUT_STOPPED: goto stopped;
+            default: goto unpack_failed;
             }
             wat = dst + size;
             wlen = 0;
@@ -678,6 +824,11 @@ write_failed:
     return false;
 stopped:
     return fail(err, errn, "Stopped.");
+nomem:
+    return fail(err, errn, "Not enough memory to unpack the .nup's game data.");
+unpack_failed:
+    damaged(n, e, "in the .nup does not unpack: the dump is damaged. Dump or download it again", err, errn);
+    return false;
 }
 
 bool nup_romfs_write(Nup *n, const NupTitle *t, NupWriteFn write, void *wuser, uint64_t to, uint8_t sha_out[32],

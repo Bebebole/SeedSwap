@@ -7,6 +7,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include "nup.h"
 #include "util.h"
 
 static bool ends_with(const char *s, const char *suffix) {
@@ -48,15 +49,30 @@ const char *nsp_kind_name(int kind) {
     }
 }
 
+bool nsp_name_is_id(const char *s) {
+    size_t n = strlen(s), digits = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (isxdigit((unsigned char)s[i])) digits++;
+        else if (!strchr("[]() _-", s[i])) return false;
+    }
+    return digits == 16 || digits == 32;
+}
+
+void nsp_name_from_file(const char *file, char *out, size_t outn) {
+    const char *f = strrchr(file, '/') ? strrchr(file, '/') + 1 : file;
+    const char *br = strchr(f, '['), *dot = strrchr(f, '.');
+    size_t nl = br ? (size_t)(br - f) : dot ? (size_t)(dot - f) : strlen(f);
+    while (nl && f[nl - 1] == ' ') nl--;
+    if (nl >= outn) nl = outn - 1;
+    memcpy(out, f, nl);
+    out[nl] = 0;
+    if (nsp_name_is_id(out)) out[0] = 0;
+}
+
 // "Super Mario Odyssey [0100000000010000][v0].nsp" -> name, title id, version
 static void parse_file_name(NspInfo *n) {
     const char *f = n->file;
-    const char *br = strchr(f, '[');
-    size_t nl = br ? (size_t)(br - f) : (strlen(f) > 4 ? strlen(f) - 4 : strlen(f));
-    while (nl && f[nl - 1] == ' ') nl--;
-    if (nl >= sizeof(n->name)) nl = sizeof(n->name) - 1;
-    memcpy(n->name, f, nl);
-    n->name[nl] = 0;
+    nsp_name_from_file(f, n->name, sizeof(n->name));
     for (const char *p = f; (p = strchr(p, '[')); p++) {
         const char *q = strchr(p, ']');
         if (!q) break;
@@ -105,11 +121,13 @@ static int cmp_nsp(const void *a, const void *b) {
     return c ? c : x->kind - y->kind;
 }
 
+void nsp_sort(NspInfo *out, int count) { qsort(out, (size_t)count, sizeof(NspInfo), cmp_nsp); }
+
 int nsp_scan(NspInfo *out, int max) {
     int count = 0;
     scan_dir(NSP_DIR, out, max, &count);
     scan_dir("/", out, max, &count);
-    qsort(out, (size_t)count, sizeof(NspInfo), cmp_nsp);
+    nsp_sort(out, count);
     return count;
 }
 
@@ -120,7 +138,7 @@ bool nsp_inspect(NspInfo *n) {
     n->inspected = true;
     VfsFile *f = vfs_open(VFS_SD, n->path, false);
     if (!f) { snprintf(n->err, sizeof(n->err), "cannot open: %s", vfs_last_error()); return false; }
-    uint8_t h[0x200];
+    uint8_t h[0x400];
     size_t got = 0;
     bool ok = vfs_read(f, 0, h, sizeof(h), &got) == 0 && got == sizeof(h) && !memcmp(h, "PFS0", 4);
     if (!ok && got == sizeof(h) && !memcmp(h, "NUP\x01", 4)) {
@@ -128,8 +146,8 @@ bool nsp_inspect(NspInfo *n) {
         // table (nup.h). The table says what it is, not the file name: a Switch 2 Edition upgrade pack's file
         // carries the game's ID.
         uint32_t titles = rd32(h + 0x80 + 4);
-        vfs_close(f);
-        if (memcmp(h + 0x80, "TOC\x01", 4) || !titles || titles > 4) {
+        if (memcmp(h + 0x80, "TOC\x01", 4) || !titles || titles > 8) {
+            vfs_close(f);
             snprintf(n->err, sizeof(n->err), "a .nup SeedSwap cannot read");
             return false;
         }
@@ -137,8 +155,13 @@ bool nsp_inspect(NspInfo *n) {
         uint64_t base = 0, addon = 0;
         for (uint32_t i = 0; i < titles; i++) {
             const uint8_t *r = h + 0x80 + 0x30 + 0x40 * i;
-            uint64_t tid = rd64(r);
-            uint32_t what = rd32(r + 24);   // 0 the game, 1 an update, 2 add-on content
+            uint64_t tid = rd64(r), rec_at = rd64(r + 32);
+            uint32_t what = r[24], rec_size = rd32(r + 40);   // 0 the game, 1 an update, 2 add-on content
+            // a file name without the game's name: the name in the dump's records
+            uint8_t *rec = !n->name[0] && rec_size >= 8 && rec_size <= 8u * 1024 * 1024 ? malloc(rec_size) : NULL;
+            if (rec && vfs_read(f, rec_at, rec, rec_size, &got) == 0 && got == rec_size)
+                nup_record_name(rec, rec_size, n->name, sizeof(n->name));
+            free(rec);
             if (what == 0 && kind_of(tid) == NSP_BASE && !base) base = tid;
             if (what == 1 && rd32(r + 20) > newest) newest = rd32(r + 20);
             if (what == 2 && !addon) {
@@ -146,6 +169,7 @@ bool nsp_inspect(NspInfo *n) {
                 addon_version = rd32(r + 20);
             }
         }
+        vfs_close(f);
         if (base && !n->title_id) n->title_id = base;
         if (!base && addon) {   // DLC
             n->title_id = addon;
