@@ -1,5 +1,13 @@
 # Installing SeedSwap
 
+> [!CAUTION]
+> **This is the experimental branch.** It adds Add to HOME, which installs your games on the HOME
+> menu. I haven't had much time to test it yet, so expect bugs. For the stable version, use the
+> **[latest release](../../releases/latest)** and the `main` branch.
+>
+> **Nintendo can ban your console.** Installing games Nintendo didn't sign, and patching the system so
+> they start, is the kind of thing Nintendo bans consoles for. Use it at your own risk!!
+
 > [!WARNING]
 > **SeedSwap can brick your console.** It's rare, but it can happen. SeedSwap runs on the same base
 > as seedsow-semi-untethered and uses the same Seedsow file system code (Seedsow FS), so anything that
@@ -26,14 +34,14 @@ their authors and check every file.
 
 **With `build.exe` (Windows):**
 
-1. From the [latest release](../../releases/latest), download **`build.exe`** and **`seedswap.nro`**
+1. From the [experimental release](../../releases/tag/v1.0.1-experimental), download **`build.exe`** and **`seedswap.nro`**
    into one folder.
 2. Double-click **`build.exe`**. If Windows warns about an unknown app, click **More info → Run
    anyway**.
 
 **With Python (any PC, Python 3.8 or newer):**
 
-1. From the [latest release](../../releases/latest), download **`seedswap.nro`** and **Source code
+1. From the [experimental release](../../releases/tag/v1.0.1-experimental), download **`seedswap.nro`** and **Source code
    (zip)**.
 2. Unzip the source code, and put `seedswap.nro` in that folder.
 3. Open a terminal there and run `python3 build.py --nro seedswap.nro`. On Windows, use `py` in place
@@ -117,6 +125,22 @@ Run the launcher (Seedsow → A) every time you turn the console on.
 
 Each game keeps its own save.
 
+## 6. Put a game on the HOME menu (experimental)
+
+This installs a game on the SD card with its own HOME icon, so you start it from HOME instead of
+through a host. Read the ban warning at the top first.
+
+1. Copy the game's dump to `SD:/seedswap/nsp/`, with its update if you have one, and your
+   `prod.keys` to `SD:/switch/prod.keys`.
+2. In SeedSwap, open **Convert**, pick the game and press **X**. Check the name, version and size,
+   then press **A**.
+3. Start the game from HOME.
+
+- It starts only while the loader is in: run the launcher (Seedsow → A) after every restart first.
+- It has its own save, separate from the copy in SeedSwap's library.
+- To take it off HOME, pick the same dump in **Convert**, press **X**, then **X** again. Its save is
+  kept.
+
 ## Without Seedsow: SmileBASIC 4 and ns2jb
 
 No Seedsow? SeedSwap also runs with ns2jb and SmileBASIC 4. Nothing is written to a save, but you
@@ -162,6 +186,9 @@ the host too.
 
 - **New SeedSwap:** copy the new `seedswap.nro` to `SD:/switch/seedswap.nro`.
 - **New SD files or save:** do step 1 again with the new release, then repeat steps 2 and 3.
+- **Coming from 0.14 or older:** you need the new SD files (HOME games need the new loader image).
+  They reset the play user and any hosts you added: after the next launcher run, go to **Saves**,
+  press **Y** and pick your user again, restart, and add your hosts again (**Library**, **-**).
 - **New kaiHEN:** copy all of its zip to the root of the SD card. Restart the console, then run A:
   it moves the new kaiHEN into place, if this save supports it.
 

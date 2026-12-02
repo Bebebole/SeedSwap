@@ -8,7 +8,7 @@
 -- fixups are flat triples {offset, kind, addend}: u64 at offset := value[kind] + addend
 return {
   format = 1,
-  generated = "2026-11-25T23:56:52.372Z",
+  generated = "2026-11-25T22:54:56.697Z",
   builder = "semi-untethered-port/tools/build_install_image.cjs",
   modloader = {
     templates_sha256 = "782e9a1176ee89534123134de28b5eda80a5c135981d42785e94c01631fdb1ea",
@@ -72,6 +72,14 @@ return {
     file_ref_offset = 32,
   },
   fingerprint = {
+    {
+      191960,
+      "a0020036e8fb45b91f05007141250054",
+    },
+    {
+      193248,
+      "fa340036e003119102258052e1031f2a",
+    },
     {
       309440,
       "08a00091290080520801e9b81f050031",
@@ -423,8 +431,32 @@ return {
       orig = "7f2303d5ff0301d1fd7b01a9f65702a9",
       repl = "5f2403d5378205141f2003d51f2003d5",
     },
+    {
+      name = "Sig.Header1",
+      off = 191960,
+      orig = "a0020036e8fb45b91f05007141250054",
+      repl = "1f2003d5e8fb45b91f05007141250054",
+    },
+    {
+      name = "Sig.Header2",
+      off = 193248,
+      orig = "fa340036e003119102258052e1031f2a",
+      repl = "1f2003d5e003119102258052e1031f2a",
+    },
   },
-  sig_patch = false,
+  sig_patch = {
+    result = 2313218,
+    sites = {
+      {
+        name = "Sig.Header1",
+        off = 191960,
+      },
+      {
+        name = "Sig.Header2",
+        off = 193248,
+      },
+    },
+  },
   files = {
     {
       title = "0100ee5021c9e000",
