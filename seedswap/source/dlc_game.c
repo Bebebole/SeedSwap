@@ -11,6 +11,7 @@
 #include "compat_game.h"
 #include "dlcpkg.h"
 #include "dumpcheck.h"
+#include "nup.h"
 
 _Static_assert(DLC_IDS_TEXT > 17 * AOC_MAX_ADD_ONS, "game.ini dlc holds AOC_MAX_ADD_ONS IDs");
 
@@ -19,6 +20,8 @@ _Static_assert(DLC_IDS_TEXT > 17 * AOC_MAX_ADD_ONS, "game.ini dlc holds AOC_MAX_
 
 static const struct { uint64_t id; const char *name; } KNOWN[] = {
     {0x0100152000023001ull, "Booster Course Pass"},  // Mario Kart 8 Deluxe
+    // Switch 2 Edition upgrade packs (System/AoCUpgradeVersion.txt and NVN2 shaders in their files)
+    {0x01007EF00011F003ull, "Switch 2 Edition upgrade"},  // The Legend of Zelda: Breath of the Wild
 };
 
 const char *dlc_known_name(uint64_t title_id) {
@@ -350,7 +353,8 @@ static DlcVerdict judge_new(const DlcPackage *pkg, const char *label, const Buil
                             const char *const *siblings, int nsiblings, const char *nsp_path, const char *keys,
                             char *msg, size_t msgn) {
     DlcPack me = {label, pkg->image, pkg->image ? pkg->image_size : 0, pkg->is_signed ? 1 : 0};
-    if (pkg->is_signed) { msg[0] = 0; return DLC_OK; }
+    // signed, or a .nup file dump, whose files are each checked against the dump's own list as they are copied
+    if (pkg->is_signed || pkg->from_nup) { msg[0] = 0; return DLC_OK; }
     if (pkg->stream) {
         snprintf(msg, msgn, "%s isn't signed by Nintendo, and it is too big to check here. Use an original dump of it.",
                  label);
@@ -409,11 +413,50 @@ static bool sha_region(VfsFile *f, int64_t off, int64_t size, uint8_t out[32]) {
 // One add-on dump to build in (dlc_add_set).
 typedef struct {
     DlcPackage pkg;
+    Nup *nup;                  // a .nup file dump: pkg describes it, its RomFS image is built as it is copied
+    const NupTitle *nup_title;
     int index;
     char name[96], file[16];
     bool take;
     uint8_t sha[32];
 } NewPack;
+
+// A .nup that holds one add-on content's files and nothing else (a Switch 2 Edition upgrade pack): no keys needed.
+static bool nup_pack_read(VfsFile *f, NewPack *p, char *err, size_t errn) {
+    char e2[300];
+    Nup *n = nup_open(vfs_cb, f, (uint64_t)vfs_size(f), e2, sizeof(e2));
+    if (!n) {
+        snprintf(err, errn, "%s", e2);
+        return false;
+    }
+    int count = nup_addon_count(n);
+    const NupTitle *t = count ? nup_addon(n, 0) : NULL;
+    uint64_t image = 0, low = t ? t->title_id & 0xFFFull : 0;
+    if (!count) snprintf(err, errn, "This .nup holds a game, not DLC.");
+    else if (nup_base(n)) snprintf(err, errn, "This .nup holds a game and DLC. Use a .nup with the DLC alone.");
+    else if (count > 1) snprintf(err, errn, "This .nup holds %d add-ons. Use one .nup per add-on.", count);
+    else if (low == 0 || low == 0x800 || t->title_id < 0x1000)
+        snprintf(err, errn, "The .nup's ID %016llx is not a DLC ID.", (unsigned long long)t->title_id);
+    else if (nup_romfs_size(n, t, &image, err, errn)) {
+        memset(&p->pkg, 0, sizeof(p->pkg));
+        p->pkg.title_id = t->title_id;
+        p->pkg.application_id = (t->title_id & ~0xFFFull) - 0x1000;
+        p->pkg.version = t->version;
+        p->pkg.image_size = (size_t)image;
+        p->pkg.from_nup = true;
+        snprintf(p->pkg.data_nca, sizeof(p->pkg.data_nca), "romfs");
+        p->nup = n;
+        p->nup_title = t;
+        return true;
+    }
+    nup_close(n);
+    return false;
+}
+
+static bool is_nup_file(VfsFile *f) {
+    uint8_t h[4];
+    return read_at(f, 0, h, 4) && nup_is_header(h, 4);
+}
 
 // Adds a sentence about a dump that is left out to out->skipped.
 static void skip_note(DlcResult *out, const char *text) {
@@ -478,8 +521,13 @@ static bool dlc_add_set(const char *const *paths, int npaths, bool strict, const
 
     // 1. the dumps, and what is built in already
     if (cb) cb(0.01f, "Reading the add-on content…");
-    keys = read_text(VFS_SD, keys_path, 256 * 1024);
-    if (!keys) { snprintf(err, errn, "The keys file %s could not be read.", keys_path); goto out; }
+    keys = keys_read(keys_path);
+    if (!keys) {
+        bool all_nup = true;
+        for (int k = 0; k < npaths; k++) all_nup &= nup_is_name(paths[k]);
+        if (!all_nup) { snprintf(err, errn, "The keys file %s could not be read.", keys_path); goto out; }
+        keys = strdup("");   // a .nup needs none
+    }
     ini = read_text(VFS_SD, ini_path, 16384);
     if (!ini) ini = strdup("");
     char list[DLC_IDS_TEXT] = "", base_hex[200] = "", signed_list[DLC_IDS_TEXT] = "";
@@ -497,7 +545,8 @@ static bool dlc_add_set(const char *const *paths, int npaths, bool strict, const
         if (!nf) snprintf(e, sizeof(e), "%s could not be opened.", paths[k]);
         else {
             char why[300];
-            bool read_ok = dlcpkg_read(vfs_cb, nf, (uint64_t)vfs_size(nf), keys, &p->pkg, why, sizeof(why));
+            bool read_ok = is_nup_file(nf) ? nup_pack_read(nf, p, why, sizeof(why))
+                                           : dlcpkg_read(vfs_cb, nf, (uint64_t)vfs_size(nf), keys, &p->pkg, why, sizeof(why));
             vfs_close(nf);
             if (!read_ok) {
                 if (strict) snprintf(e, sizeof(e), "%s", why);
@@ -688,12 +737,21 @@ static bool dlc_add_set(const char *const *paths, int npaths, bool strict, const
             if (files[i].data || files[i].at) continue;
             int k = 0;
             while (k < npaths && !(np[k].take && !strcmp(np[k].file, files[i].name))) k++;
-            if (k == npaths || !np[k].pkg.stream) { snprintf(err, errn, "Internal error: %s has no data.", files[i].name); goto undo; }
+            if (k == npaths || (!np[k].pkg.stream && !np[k].nup)) {
+                snprintf(err, errn, "Internal error: %s has no data.", files[i].name);
+                goto undo;
+            }
             w = zero_fill(rf, cursor, (int64_t)plan.file_offset[i]);
             VfsFile *src = w ? vfs_open(VFS_SD, paths[k], false) : NULL;
             Copying cp = {cb, np[k].name, 0.82f, 0.88f};
-            w = src && dlcpkg_copy(&np[k].pkg, vfs_cb, src, rf_write, rf, plan.file_offset[i], np[k].sha, copy_progress,
-                                   &cp, err, errn);
+            if (src && np[k].nup) {   // the RomFS image built from the .nup's files, each checked as it is read
+                nup_set_reader(np[k].nup, vfs_cb, src);
+                w = nup_romfs_write(np[k].nup, np[k].nup_title, rf_write, rf, plan.file_offset[i], np[k].sha,
+                                    copy_progress, &cp, err, errn);
+                nup_set_reader(np[k].nup, vfs_cb, NULL);
+            } else
+                w = src && dlcpkg_copy(&np[k].pkg, vfs_cb, src, rf_write, rf, plan.file_offset[i], np[k].sha,
+                                       copy_progress, &cp, err, errn);
             if (src) vfs_close(src);
             if (!w) {
                 if (!src) snprintf(err, errn, "%s could not be opened again.", paths[k]);
@@ -846,7 +904,10 @@ out:
     if (rf) vfs_close(rf);
     for (int i = 0; i < nbuilt; i++) free(built[i].image);
     romfs_plan_free(&plan);
-    for (int k = 0; np && k < npaths; k++) dlcpkg_free(&np[k].pkg);
+    for (int k = 0; np && k < npaths; k++) {
+        dlcpkg_free(&np[k].pkg);
+        nup_close(np[k].nup);
+    }
     free(np);
     if (keys) {
         memset(keys, 0, strlen(keys));

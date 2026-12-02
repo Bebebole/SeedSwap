@@ -6,6 +6,59 @@
 #include <stdlib.h>
 #include <string.h>
 
+char SS_ROOT[SS_PATH_MAX] = SS_ROOT_OLD, SS_CONFIG[SS_PATH_MAX] = SS_ROOT_OLD;
+char NSP_DIR[SS_PATH_MAX] = SS_ROOT_OLD "/nsp", HOME_DIR[SS_PATH_MAX] = SS_ROOT_OLD "/home",
+     HOSTS_DIR[SS_PATH_MAX] = SS_ROOT_OLD "/hosts", MODS_DIR[SS_PATH_MAX] = SS_ROOT_OLD "/mods",
+     NUPKG_DIR[SS_PATH_MAX] = SS_ROOT_OLD "/home-build", KLFS_HOSTS_INI[SS_PATH_MAX] = SS_ROOT_OLD "/kaihen-hosts.ini",
+     COMPAT_PATCHER[SS_PATH_MAX] = SS_ROOT_OLD "/system/cmptldr.nso",
+     COMPAT_PATCHER_TRY[SS_PATH_MAX] = SS_ROOT_OLD "/system/cmptldr.try",
+     LEGACY_HOST_NPDM[SS_PATH_MAX] = SS_ROOT_OLD "/system/seedsow-main.npdm",
+     CONFIG_INI[SS_PATH_MAX] = SS_ROOT_OLD "/config.ini", LOG_PATH[SS_PATH_MAX] = SS_ROOT_OLD "/log.txt",
+     GAMES_DIR[SS_PATH_MAX] = SS_ROOT_OLD "/games", SAVES_DIR[SS_PATH_MAX] = SS_ROOT_OLD "/saves",
+     BACKUPS_DIR[SS_PATH_MAX] = SS_ROOT_OLD "/backups", SYSTEM_DIR[SS_PATH_MAX] = SS_ROOT_OLD "/system",
+     STATE_INI[SS_PATH_MAX] = SS_ROOT_OLD "/state.ini", JOURNAL_INI[SS_PATH_MAX] = SS_ROOT_OLD "/journal.ini";
+
+void ss_paths_set(const char *root, const char *config) {
+    snprintf(SS_ROOT, sizeof(SS_ROOT), "%s", root);
+    snprintf(SS_CONFIG, sizeof(SS_CONFIG), "%s", config);
+    snprintf(NSP_DIR, sizeof(NSP_DIR), "%s/nsp", root);
+    snprintf(HOME_DIR, sizeof(HOME_DIR), "%s/home", root);
+    snprintf(HOSTS_DIR, sizeof(HOSTS_DIR), "%s/hosts", root);
+    snprintf(MODS_DIR, sizeof(MODS_DIR), "%s/mods", root);
+    snprintf(NUPKG_DIR, sizeof(NUPKG_DIR), "%s/home-build", root);
+    snprintf(KLFS_HOSTS_INI, sizeof(KLFS_HOSTS_INI), "%s/kaihen-hosts.ini", root);
+    snprintf(COMPAT_PATCHER, sizeof(COMPAT_PATCHER), "%s/system/cmptldr.nso", root);
+    snprintf(COMPAT_PATCHER_TRY, sizeof(COMPAT_PATCHER_TRY), "%s/system/cmptldr.try", root);
+    snprintf(LEGACY_HOST_NPDM, sizeof(LEGACY_HOST_NPDM), "%s/system/seedsow-main.npdm", root);
+    snprintf(CONFIG_INI, sizeof(CONFIG_INI), "%s/config.ini", config);
+    snprintf(LOG_PATH, sizeof(LOG_PATH), "%s/log.txt", config);
+    snprintf(GAMES_DIR, sizeof(GAMES_DIR), "%s/games", root);
+    snprintf(SAVES_DIR, sizeof(SAVES_DIR), "%s/saves", root);
+    snprintf(BACKUPS_DIR, sizeof(BACKUPS_DIR), "%s/backups", root);
+    snprintf(SYSTEM_DIR, sizeof(SYSTEM_DIR), "%s/system", root);
+    snprintf(STATE_INI, sizeof(STATE_INI), "%s/state.ini", root);
+    snprintf(JOURNAL_INI, sizeof(JOURNAL_INI), "%s/journal.ini", root);
+}
+
+// SD:/seedswap counts when it is a folder with something in it: an empty one (left by a tool or an unzipped
+// release) doesn't pull a new card back to the old place. Once SeedSwap has used the new places (SD:/config/seedswap
+// is there), it stays with them, even if something later writes into SD:/seedswap (an old PC tool).
+void ss_paths_init(void) {
+    bool dir = false, old = false, used_new = false;
+    VfsEntry *e = NULL;
+    int n = 0;
+    if (vfs_stat(VFS_SD, SS_ROOT_OLD, &dir, NULL) == 0 && dir && vfs_list(VFS_SD, SS_ROOT_OLD, &e, &n) == 0) {
+        old = n > 0;
+        free(e);
+    }
+    used_new = vfs_stat(VFS_SD, SS_CONFIG_NEW, &dir, NULL) == 0 && dir;
+    if (old && !used_new) ss_paths_set(SS_ROOT_OLD, SS_ROOT_OLD);
+    else ss_paths_set(SS_ROOT_NEW, SS_CONFIG_NEW);
+    if (old && used_new)
+        app_log("SD:%s has files, but SeedSwap uses SD:%s and SD:%s on this card; move what you need there",
+                SS_ROOT_OLD, SS_ROOT_NEW, SS_CONFIG_NEW);
+}
+
 bool ini_get(const char *text, const char *key, char *out, size_t n) {
     size_t kl = strlen(key);
     for (const char *p = text; p && *p;) {
@@ -52,6 +105,44 @@ char *read_text(VfsRoot r, const char *path, size_t max) {
     return read_blob(r, path, max, &b, NULL) ? b : NULL;
 }
 
+const char *title_keys_path(void) {
+    static char own[SS_PATH_MAX + 16];
+    snprintf(own, sizeof(own), "%s/title.keys", SS_ROOT);
+    const char *places[] = {"/switch/title.keys", own};
+    for (size_t k = 0; k < sizeof(places) / sizeof(*places); k++) {
+        bool dir = false;
+        if (vfs_stat(VFS_SD, places[k], &dir, NULL) == 0 && !dir) return places[k];
+    }
+    return NULL;
+}
+
+#define TITLE_KEYS_MAX (4u * 1024 * 1024)
+
+char *keys_read(const char *keys_path) {
+    char *keys = keys_path && keys_path[0] ? read_text(VFS_SD, keys_path, 256 * 1024) : NULL;
+    const char *tk = keys ? title_keys_path() : NULL;
+    if (!tk) return keys;
+    char *titles = read_text(VFS_SD, tk, TITLE_KEYS_MAX);
+    if (!titles) {
+        app_log("%s could not be read (more than %u MiB?)", tk, TITLE_KEYS_MAX >> 20);
+        return keys;
+    }
+    // the title keys after prod.keys' lines: their names (32 hex digits) can't be prod.keys names
+    size_t a = strlen(keys), b = strlen(titles);
+    char *both = malloc(a + b + 2);
+    if (both) {
+        memcpy(both, keys, a);
+        both[a] = '\n';
+        memcpy(both + a + 1, titles, b + 1);
+    }
+    memset(titles, 0, b);
+    free(titles);
+    if (!both) return keys;
+    memset(keys, 0, a);
+    free(keys);
+    return both;
+}
+
 bool write_text(VfsRoot r, const char *path, const char *text) {
     size_t n = strlen(text);
     bool dir = false;
@@ -84,12 +175,12 @@ void app_log(const char *fmt, ...) {
     }
     memcpy(g_log + g_log_len, line, n + 1);
     g_log_len += n;
-    // append to SD:/seedswap/log.txt
-    const char *path = SS_ROOT "/log.txt";
+    // append to LOG_PATH
+    const char *path = LOG_PATH;
     bool dir = false;
     int64_t size = 0;
     if (vfs_stat(VFS_SD, path, &dir, &size) != 0) {
-        vfs_mkdir(VFS_SD, SS_ROOT);
+        mkdirs(VFS_SD, SS_CONFIG);
         if (vfs_create(VFS_SD, path, 0) != 0) return;
         size = 0;
     } else if (size > 512 * 1024) {

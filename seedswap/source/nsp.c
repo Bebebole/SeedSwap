@@ -69,7 +69,7 @@ static void parse_file_name(NspInfo *n) {
 }
 
 bool nsp_is_dump(const char *f) {
-    return ends_with(f, ".nsp") || ends_with(f, ".nsz") || ends_with(f, ".xci") || ends_with(f, ".xcz");
+    return ends_with(f, ".nsp") || ends_with(f, ".nsz") || ends_with(f, ".xci") || ends_with(f, ".xcz") || ends_with(f, ".nup");
 }
 
 static void scan_dir(const char *dir, NspInfo *out, int max, int *count) {
@@ -86,6 +86,7 @@ static void scan_dir(const char *dir, NspInfo *out, int max, int *count) {
         snprintf(n.path, sizeof(n.path), "%s/%s", strcmp(dir, "/") ? dir : "", e[i].name);
         n.size = e[i].size;
         parse_file_name(&n);
+        if (!strcmp(n.container, ".nup")) nsp_inspect(&n);   // its table says whether it is a game or DLC
         int at = *count < max ? (*count)++ : -1;
         // full: a game or an update takes a DLC dump's place, so a game is never hidden behind its DLC
         for (int j = max - 1; at < 0 && n.kind != NSP_DLC && j >= 0; j--)
@@ -122,6 +123,41 @@ bool nsp_inspect(NspInfo *n) {
     uint8_t h[0x200];
     size_t got = 0;
     bool ok = vfs_read(f, 0, h, sizeof(h), &got) == 0 && got == sizeof(h) && !memcmp(h, "PFS0", 4);
+    if (!ok && got == sizeof(h) && !memcmp(h, "NUP\x01", 4)) {
+        // a .nup: the game's files; its titles (the base game, an update, add-on content) at the start of its
+        // table (nup.h). The table says what it is, not the file name: a Switch 2 Edition upgrade pack's file
+        // carries the game's ID.
+        uint32_t titles = rd32(h + 0x80 + 4);
+        vfs_close(f);
+        if (memcmp(h + 0x80, "TOC\x01", 4) || !titles || titles > 4) {
+            snprintf(n->err, sizeof(n->err), "a .nup SeedSwap cannot read");
+            return false;
+        }
+        uint32_t newest = 0, addon_version = 0;
+        uint64_t base = 0, addon = 0;
+        for (uint32_t i = 0; i < titles; i++) {
+            const uint8_t *r = h + 0x80 + 0x30 + 0x40 * i;
+            uint64_t tid = rd64(r);
+            uint32_t what = rd32(r + 24);   // 0 the game, 1 an update, 2 add-on content
+            if (what == 0 && kind_of(tid) == NSP_BASE && !base) base = tid;
+            if (what == 1 && rd32(r + 20) > newest) newest = rd32(r + 20);
+            if (what == 2 && !addon) {
+                addon = tid;
+                addon_version = rd32(r + 20);
+            }
+        }
+        if (base && !n->title_id) n->title_id = base;
+        if (!base && addon) {   // DLC
+            n->title_id = addon;
+            n->version[0] = 0;
+            if (addon_version) snprintf(n->version, sizeof(n->version), "v%u", addon_version);
+        }
+        n->with_update = newest != 0;
+        if (!n->version[0] && newest) snprintf(n->version, sizeof(n->version), "v%u", newest);
+        n->kind = n->title_id ? kind_of(n->title_id) : NSP_BASE;
+        n->ok = true;
+        return true;
+    }
     if (!ok && got == sizeof(h)) {
         // a cartridge image: its header at 0x100 (or after a 0x1000-byte key area); the contents are read
         // with the keys when it is converted

@@ -85,7 +85,8 @@ static int key_generation(const uint8_t *header) {
     return g > 0 ? g - 1 : 0;
 }
 
-// The key for the NCA's sections: from the ticket (rights ID set) or from the key area.
+// The key for the NCA's sections: from the title key (rights ID set) or from the key area. The title key comes
+// from a common ticket in the dump, else from the user's title.keys (its lines are in the keys text, keys_read).
 static bool section_key(Ctx *c, const Pfs0Entry *e, const uint8_t *header, uint8_t key[16]) {
     char name[48];
     int gen = key_generation(header);
@@ -94,22 +95,30 @@ static bool section_key(Ctx *c, const Pfs0Entry *e, const uint8_t *header, uint8
         const Ticket *t = NULL;
         for (int i = 0; i < c->ticket_count; i++)
             if (!c->tickets[i].bad && !memcmp(c->tickets[i].rights_id, header + 0x230, 16)) t = &c->tickets[i];
-        if (!t)
-            return fail(c, "The dump holds no ticket for %s, so it cannot be decrypted. Dump it again with its ticket "
-                           "(a \"standard crypto\" or common-ticket dump).", e->name);
-        if (!t->common) {
+        uint8_t title_key[16];   // still encrypted with the title KEK
+        char rights[33];
+        for (int b = 0; b < 16; b++) snprintf(rights + 2 * b, 3, "%02x", header[0x230 + b]);
+        if (t && t->common) memcpy(title_key, t->title_key, 16);
+        else if (!keys_get(c->keys, rights, title_key, 16)) {
+            if (!t)
+                return fail(c, "The dump holds no ticket for %s, so it cannot be decrypted. Dump it again with its "
+                               "ticket, or put title.keys from the console that bought it at SD:/switch/title.keys.",
+                            e->name);
             snprintf(c->err, c->errn,
                      "The dump's ticket is personalised (it belongs to the console with device ID %016llx): its key "
-                     "can only be read on that console's own system. Dump it with a common ticket instead.",
-                     (unsigned long long)t->device_id);
+                     "can only be read on that console. Dump it with a common ticket, or put title.keys from that "
+                     "console at SD:/switch/title.keys.", (unsigned long long)t->device_id);
             return false;
         }
         snprintf(name, sizeof(name), "titlekek_%02x", gen);
         uint8_t kek[16];
-        if (!keys_get(c->keys, name, kek, 16))
+        if (!keys_get(c->keys, name, kek, 16)) {
+            memset(title_key, 0, sizeof(title_key));
             return fail(c, "prod.keys has no %s, which this dump needs. Use a newer keys file from your console.", name);
-        aes128_ecb_decrypt(kek, t->title_key, key, 16);
+        }
+        aes128_ecb_decrypt(kek, title_key, key, 16);
         memset(kek, 0, sizeof(kek));
+        memset(title_key, 0, sizeof(title_key));
         return true;
     }
     static const char *AREAS[] = {"application", "ocean", "system"};

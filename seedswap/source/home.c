@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "home.h"
+#include "wb.h"
+#include "sigcmd.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +10,7 @@
 #include "compat/nsofile.h"
 #include "crypto.h"
 #include "hosts.h"
+#include "nup.h"
 #include "pkg.h"
 #include "stage.h"
 
@@ -78,6 +81,7 @@ typedef struct {
     uint8_t entry[CODEINFO_ENTRY];
 } CodeInfo;
 
+// A Switch 2 host whose own signed NPDM and code data SeedSwap keeps (SD:/seedswap/hosts/<id>/).
 typedef struct {
     uint64_t id;
     char name[64];
@@ -98,17 +102,49 @@ typedef struct {
     CodeInfo infos[MAX_CODEINFO];
     int info_count;
     HomeInstall info;
-    Donor donor;
+    Donor donor;       // a Switch 2 game stored in clear: whose signature it starts with (npdm NULL: none needed)
 } Job;
 
 static bool exefs_npdm(Nca *n, uint8_t **out, size_t *size);
 static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size_t whyn);
 
-static bool loader_reads_s2(void) {
-    char *img = read_text(VFS_SD, INSTALL_DIR "/image.lua", 256 * 1024);
-    bool ok = img && strstr(img, "name = \"NCA.Reader\"");
-    free(img);
-    return ok;
+// Games on HOME need signature patches: FS then opens an NCA whose header fails its signature check, and a
+// Switch 2 game dumped in the Switch 1 format with the content attributes Switch 2 content has. They come from
+// the HEN of ouncebrew/kaihen#34, or from SeedSwap's plugin (plat_signature_source). The plugin gets FS's process
+// from HEN on kaiHEN 20261201.1 and newer, whatever started kaiHEN, or from the Seedsow launcher on 20261201.
+// SeedSwap puts the plugin on the SD card here when it isn't there or is another build; kaiHEN starts it at its
+// next start.
+static bool patches_ready(char *err, size_t errn) {
+    if (klfs_level() < 1) {
+        snprintf(err, errn, "Games on HOME need kaiHEN's LayeredFS, which isn't on now.");
+        return false;
+    }
+    SigSource src = plat_signature_source();
+    if (src == SIGSRC_HEN || src == SIGSRC_PLUGIN) return true;
+    if (klfs_level() < 3) {
+        snprintf(err, errn, "Games on HOME need kaiHEN 20261201.1 or newer.");
+        return false;
+    }
+    int put = plat_signature_plugin_install();   // also replaces an older build of the plugin
+    if (put >= 0) app_log("HOME: signature patch plugin %s SD:" SIGCMD_PLUGIN_FILE, put ? "put on" : "already on");
+    else app_log("ERROR HOME: SD:" SIGCMD_PLUGIN_FILE " could not be written: %s", vfs_last_error());
+    bool old_hen = src == SIGSRC_PLUGIN_OLD_HEN || plat_hen_protocol() < 14;
+    if (put < 0)
+        snprintf(err, errn, "Games on HOME need SeedSwap's signature patch plugin, which couldn't be put on the "
+                 "SD card (SD:" SIGCMD_PLUGIN_FILE ").");
+    else if (old_hen)
+        snprintf(err, errn, "Games on HOME need kaiHEN 20261201.1 or newer. Update kaiHEN, then restart the "
+                 "console.");
+    else if (src == SIGSRC_PLUGIN_OUTDATED)
+        snprintf(err, errn, "A new build of SeedSwap's signature patch plugin is on the SD card. Restart the "
+                 "console to start it.");
+    else if (src == SIGSRC_PLUGIN_NO_FS && !put)
+        snprintf(err, errn, "SeedSwap's signature patch plugin couldn't get FS's process from kaiHEN. Restart the "
+                 "console. If it happens again, see SD:" SIGCMD_STATUS_FILE ".");
+    else
+        snprintf(err, errn, "Games on HOME need SeedSwap's signature patch plugin. It's on the SD card now: "
+                 "restart the console.");
+    return false;
 }
 
 static int vfs_cb(void *user, uint64_t off, void *buf, size_t n) {
@@ -243,7 +279,11 @@ static bool add_meta(Job *j, Pkg *p, const PkgMeta *want, char *err, size_t errn
 static bool job_open(const char *base_path, const char *update_path, const char *keys_path, Job *j, char *err,
                      size_t errn) {
     memset(j, 0, sizeof(*j));
-    char *keys = keys_path && keys_path[0] ? read_text(VFS_SD, keys_path, 256 * 1024) : NULL;
+    if (nup_is_name(base_path) || (update_path && nup_is_name(update_path))) {
+        snprintf(err, errn, "A .nup holds the game's files, not the packages HOME needs. Add it to the library instead.");
+        return false;
+    }
+    char *keys = keys_read(keys_path);
     const char *paths[2] = {base_path, update_path && update_path[0] && strcmp(update_path, base_path) ? update_path : NULL};
     char e2[300];
     bool ok = true;
@@ -304,13 +344,9 @@ static bool job_open(const char *base_path, const char *update_path, const char 
             return false;
         }
         if (!it->program || !(it->convert || it->cartridge || it->plain)) continue;
+        // Loader checks every program's header signature with the key in main.npdm (retail Loader always does):
+        // a Switch 2 game in clear has none that holds, so it starts with a host's signature and ACID
         if (it->plain && (it->program_id >> 56) == 0x04 && !j->donor.npdm) {
-            if (!loader_reads_s2()) {
-                snprintf(err, errn, "The loader on the SD card can't start Switch 2 games from HOME. Put its new install "
-                                    "image on the card first.");
-                job_close(j);
-                return false;
-            }
             Nca n;
             memset(&n, 0, sizeof(n));
             uint8_t *npdm = NULL;
@@ -346,11 +382,19 @@ static bool job_open(const char *base_path, const char *update_path, const char 
 // ---- SeedSwap's list of its installs
 
 static void ini_path(uint64_t app, char *out, size_t n) {
-    snprintf(out, n, HOME_DIR "/%016llx.ini", (unsigned long long)app);
+    snprintf(out, n, "%s/%016llx.ini", HOME_DIR, (unsigned long long)app);
 }
 
-static void codeinfo_path(uint64_t program, char *out, size_t n) {
-    snprintf(out, n, HOME_CODEINFO_DIR "/%016llx.bin", (unsigned long long)program);
+static void old_codeinfo_path(uint64_t program, char *out, size_t n) {
+    snprintf(out, n, HOME_OLD_CODEINFO_DIR "/%016llx.bin", (unsigned long long)program);
+}
+
+static bool write_whole(const char *path, const void *data, size_t n) {
+    if (vfs_stat(VFS_SD, path, NULL, NULL) == 0) vfs_delete(VFS_SD, path);
+    VfsFile *f = vfs_create(VFS_SD, path, (int64_t)n) == 0 ? vfs_open(VFS_SD, path, true) : NULL;
+    bool ok = f && vfs_write(f, 0, data, n) == 0 && vfs_flush(f) == 0;
+    if (f) vfs_close(f);
+    return ok;
 }
 
 static bool write_ini(const Job *j, bool complete) {
@@ -412,7 +456,7 @@ int home_list(HomeInstall *out, int max) {
     for (int i = 0; i < count && n < max; i++) {
         if (e[i].is_dir || !ends_with(e[i].name, ".ini")) continue;
         char path[300];
-        snprintf(path, sizeof(path), HOME_DIR "/%s", e[i].name);
+        snprintf(path, sizeof(path), "%s/%s", HOME_DIR, e[i].name);
         char *t = read_text(VFS_SD, path, 64 * 1024);
         if (t && parse_install(t, &out[n])) n++;
         free(t);
@@ -437,10 +481,13 @@ static bool undo(uint64_t app, const char *text, bool record, char *err, size_t 
         } else if (!strncmp(l, "content=", 8) && unhex(l + 8, id, 16)) {
             if (home_content_has(id) && home_content_delete(id)) FAIL("Game data could not be removed (%s).", home_last_error());
         } else if (!strncmp(l, "codeinfo=", 9)) {
-            char path[96];
-            codeinfo_path(strtoull(l + 9, NULL, 16), path, sizeof(path));
+            char path[128];
+            uint64_t program = strtoull(l + 9, NULL, 16);
+            klfs_code_verification_path(program, path, sizeof(path));
             if (vfs_stat(VFS_SD, path, NULL, NULL) == 0 && vfs_delete(VFS_SD, path))
                 FAIL("%s could not be deleted (%s).", path, vfs_last_error());
+            old_codeinfo_path(program, path, sizeof(path));
+            if (vfs_stat(VFS_SD, path, NULL, NULL) == 0) vfs_delete(VFS_SD, path);
         }
     }
 #undef FAIL
@@ -502,17 +549,43 @@ static int fix_header(const Nca *n, uint8_t h[0xc00], char *err, size_t errn) {
     return changed;
 }
 
-// ---- no BCAT for games on HOME
+// ---- the control data of games on HOME
 // Started from HOME, a game syncs its BCAT data (Nintendo's data delivery) before it loads; where the service
 // can't be reached that waits for a time-out (Odyssey: 74 s on the logo). A hosted game runs as its host, which
 // has no BCAT, and never waits. So the installed control data says the game has none: control.nacp's delivery
-// cache storage size (0x30a0) and passphrase (0x3100, 0x41 bytes) are zeroed and the RomFS hash tree, the
-// section's master hash and the header's section hash follow. The changed blocks go into the copied bytes as
-// XOR deltas: the section is AES-CTR (or plain), so stored ^ old ^ new is the new stored data.
+// cache storage size (0x30a0) and passphrase (0x3100, 0x41 bytes) are zeroed.
+// Some dumps carry control data their repacker made up (NSP Box: "original control not preserved"), with every
+// save size 0. From HOME such a game asks for its save (EnsureSaveData), none is made, and its save mount fails
+// with 2002-1002 (Bananza: "closed because an error occurred" 2 s in). A hosted game uses its host's save, so the
+// host route never shows it. So control data with no save of any kind gets an account save of 256 MiB with a
+// 128 MiB journal (more than Pokopia's 198 + 99 MiB, in which hosted Bananza runs), and temporary storage of
+// 128 MiB when it has none: Ocarina of Time (.nup, control data made up by nupkg.c) mounts temporary storage
+// (nn::fs::MountTemporaryStorage) 2 s in and closed with 2002-1002 while its size was 0 (erptdump, 2026-11-30).
+// Temporary storage exists only while the game runs, so a game that never mounts it loses nothing.
+// Such control data also names the game after its folder in every language, with no publisher; HOME then shows
+// "DonkeyKongBananza". Those names get spaces between their words (pkg_name_words): "Donkey Kong Bananza".
+// It also leaves video capture (0x3035) at 0, "off": holding the capture button then saves no clip (Switch 1 games
+// clip fine, user 2026-11-30; the console's error reports of 2026-11-28 say AcpVideoCapture 0 for Bananza from HOME,
+// 2 for Pokopia). Made-up control data with 0 there gets 2, "on", as most games have it.
+// The RomFS hash tree, the section's master hash and the header's section hash follow. The changed blocks go into
+// the copied bytes as XOR deltas: the section is AES-CTR (or plain), so stored ^ old ^ new is the new stored data.
 #define MAX_DELTAS 16
+#define NACP_VIDEO_CAPTURE 0x3035  // 0 off, 1 the game turns it on, 2 on
+#define NACP_SAVE_USER 0x3080      // account save size, then its journal size
+#define NACP_SAVE_DEVICE 0x3090    // device save size, then its journal size
 #define NACP_BCAT_SIZE 0x30a0
 #define NACP_BCAT_PASS 0x3100
 #define NACP_BCAT_PASS_LEN 0x41
+#define NACP_SAVE_USER_MAX 0x3148
+#define NACP_TEMP_SIZE 0x3168      // temporary storage size
+#define NACP_CACHE_SIZE 0x3170
+#define MADE_UP_SAVE (256ull << 20)
+#define MADE_UP_JOURNAL (128ull << 20)
+#define MADE_UP_TEMP (128ull << 20)
+#define CONTROL_NO_BCAT 1
+#define CONTROL_SAVE 2
+#define CONTROL_NAME 4
+#define CONTROL_CLIPS 8
 
 typedef struct {
     uint64_t off;   // in the NCA
@@ -588,9 +661,10 @@ static void block_hash(const uint8_t *piece, size_t len, size_t bs, int mode, ui
     fsha256_final(&c, out);
 }
 
-// 1: the control data had BCAT and the deltas and h now take it out; 0: nothing to change (no BCAT, or a
-// layout this does not handle; the NCA is then copied as it is).
-static int no_bcat(Nca *n, uint8_t h[0xc00], Deltas *ds) {
+// CONTROL_NO_BCAT | CONTROL_SAVE | CONTROL_NAME | CONTROL_CLIPS: what the deltas and h now change (BCAT taken
+// out, an account save given, made-up names spaced, clips allowed; name: the new name, at least 0x200 bytes);
+// 0: nothing to change, or a layout this does not handle (the NCA is then copied as it is).
+static int control_fix(Nca *n, uint8_t h[0xc00], Deltas *ds, char *name) {
     NcaSection s;
     if (!nca_section(n, 0, 0, &s) || s.sparse || (s.encryption != 1 && s.encryption != 3) || memcmp(s.fs + 8, "IVFC", 4))
         return 0;
@@ -615,12 +689,33 @@ static int no_bcat(Nca *n, uint8_t h[0xc00], Deltas *ds) {
     size_t nacp_len = 0;
     const uint8_t *nacp = pkg_romfs_file(img, (size_t)size[data], "control.nacp", &nacp_len);
     static const uint8_t zero[NACP_BCAT_PASS_LEN];
-    if (!nacp || nacp_len < 0x4000 ||
-        (!rd64(nacp + NACP_BCAT_SIZE) && !memcmp(nacp + NACP_BCAT_PASS, zero, NACP_BCAT_PASS_LEN))) {
+    int what = 0;
+    if (nacp && nacp_len >= 0x4000) {
+        if (rd64(nacp + NACP_BCAT_SIZE) || memcmp(nacp + NACP_BCAT_PASS, zero, NACP_BCAT_PASS_LEN)) what |= CONTROL_NO_BCAT;
+        if (!rd64(nacp + NACP_SAVE_USER) && !rd64(nacp + NACP_SAVE_USER + 8) && !rd64(nacp + NACP_SAVE_DEVICE) &&
+            !rd64(nacp + NACP_SAVE_USER_MAX) && !rd64(nacp + NACP_CACHE_SIZE))
+            what |= CONTROL_SAVE;
+        bool named = pkg_name_made_up(nacp);
+        if ((what & CONTROL_SAVE || named) && !nacp[NACP_VIDEO_CAPTURE]) what |= CONTROL_CLIPS;
+        if (named) {
+            for (int i = 0; i < 16; i++) {
+                char words[0x200];
+                const char *e = (const char *)nacp + i * 0x300;
+                pkg_name_words(e, 0x200, words, sizeof(words));
+                if (words[0] && strncmp(words, e, 0x200)) {
+                    what |= CONTROL_NAME;
+                    if (!name[0]) memcpy(name, words, sizeof(words));
+                }
+            }
+        }
+    }
+    if (!what) {
         free(img);
         return 0;
     }
-    uint64_t lo = (uint64_t)(nacp - img) + NACP_BCAT_SIZE, hi = (uint64_t)(nacp - img) + NACP_BCAT_PASS + NACP_BCAT_PASS_LEN;
+    uint64_t at = (uint64_t)(nacp - img);
+    uint64_t lo = at + (what & CONTROL_NAME ? 0 : what & CONTROL_CLIPS ? NACP_VIDEO_CAPTURE : NACP_SAVE_USER);
+    uint64_t hi = at + (what & CONTROL_SAVE ? NACP_TEMP_SIZE + 8 : NACP_BCAT_PASS + NACP_BCAT_PASS_LEN);
     // level by level from the data up: the changed block range [b0, b1] of level i, old and new
     uint64_t b0 = lo / bs[data], b1 = (hi - 1) / bs[data];
     uint64_t start = b0 * bs[data], end = (b1 + 1) * bs[data] < size[data] ? (b1 + 1) * bs[data] : size[data];
@@ -629,8 +724,26 @@ static int no_bcat(Nca *n, uint8_t h[0xc00], Deltas *ds) {
     if (ok) {
         memcpy(old, img + start, (size_t)(end - start));
         memcpy(cur, old, (size_t)(end - start));
-        wr64(cur + (lo - start), 0);
-        memset(cur + (lo - start) + (NACP_BCAT_PASS - NACP_BCAT_SIZE), 0, NACP_BCAT_PASS_LEN);
+        uint8_t *c = cur + (at - start);   // control.nacp in cur (only [lo, hi) of it is inside)
+        if (what & CONTROL_NO_BCAT) {
+            wr64(c + NACP_BCAT_SIZE, 0);
+            memset(c + NACP_BCAT_PASS, 0, NACP_BCAT_PASS_LEN);
+        }
+        if (what & CONTROL_SAVE) {
+            wr64(c + NACP_SAVE_USER, MADE_UP_SAVE);
+            wr64(c + NACP_SAVE_USER + 8, MADE_UP_JOURNAL);
+            if (!rd64(c + NACP_TEMP_SIZE)) wr64(c + NACP_TEMP_SIZE, MADE_UP_TEMP);
+        }
+        if (what & CONTROL_CLIPS) c[NACP_VIDEO_CAPTURE] = 2;
+        if (what & CONTROL_NAME) {
+            for (int i = 0; i < 16; i++) {
+                char words[0x200];
+                pkg_name_words((const char *)c + i * 0x300, 0x200, words, sizeof(words));
+                if (!words[0]) continue;
+                memset(c + i * 0x300, 0, 0x200);
+                memcpy(c + i * 0x300, words, strlen(words));
+            }
+        }
     }
     free(img);
     uint8_t *fs = h + 0x400 + 0x200 * s.index;
@@ -681,12 +794,22 @@ static int no_bcat(Nca *n, uint8_t h[0xc00], Deltas *ds) {
     free(cur);
     if (!ok) {
         deltas_free(ds);
-        app_log("HOME: %s: control data left with BCAT (its hash tree is not as expected)", n->e->name);
+        app_log("HOME: %s: control data left as dumped (its hash tree is not as expected)", n->e->name);
         return 0;
     }
-    return 1;
+    return what;
 }
 
+// ---- Switch 2 games stored in clear: a Switch 2 host's signature
+// Loader starts a program only when the code data FS gives it (a PSS signature from 0, the header's hash at
+// 0x180, flag 1 at 0x1a0) verifies under the key in the ACID of the program's main.npdm, and that ACID must be
+// Nintendo's. A Switch 2 game dumped in clear has neither for this console: its header was never signed with
+// the key its NPDM names. A Switch 2 host SeedSwap knows has both (its NPDM and code data, captured when it
+// started; hosts.c), and a Switch 2 game ACID allows the whole 0x04 application range. So the installed game's
+// main.npdm gets the host's ACID, keeping its own process fields (META, ACI0: program ID, saves, services),
+// and the loader hands Loader the host's code data for it (codeinfo/<id>.bin). The game's ACI0 must lie inside
+// the host's ACID (stage_policy), and both ACIDs must have the same place and size, so the NPDM keeps its size
+// and only the ExeFS hash tree changes.
 
 static bool hex_id(const char *s, uint64_t *id) {
     uint64_t v = 0;
@@ -700,6 +823,7 @@ static bool hex_id(const char *s, uint64_t *id) {
     return true;
 }
 
+// A file in a Program NCA's ExeFS: its section, where its bytes are in that section and its size.
 static bool exefs_file(Nca *n, NcaSection *s, const char *name, uint64_t *at, uint64_t *size) {
     if (!nca_section(n, 1, 0, s) || s->sparse || (s->encryption != 1 && s->encryption != 3) || s->hash_type != 2)
         return false;
@@ -749,6 +873,7 @@ static bool exefs_npdm(Nca *n, uint8_t **out, size_t *size) {
     return true;
 }
 
+// The ACID's place in an NPDM (META 0x78/0x7c), when it lies inside.
 static bool acid_range(const uint8_t *npdm, size_t n, uint32_t *off, uint32_t *size) {
     if (n < 0x80) return false;
     *off = rd32(npdm + 0x78);
@@ -756,6 +881,7 @@ static bool acid_range(const uint8_t *npdm, size_t n, uint32_t *off, uint32_t *s
     return *off >= 0x80 && *size && (uint64_t)*off + *size <= n;
 }
 
+// A Switch 2 host SeedSwap knows whose signed ACID covers the game's NPDM. False with a sentence in why.
 static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size_t whyn) {
     memset(d, 0, sizeof(*d));
     VfsEntry *ents = NULL;
@@ -773,9 +899,9 @@ static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size
         uint8_t *npdm = NULL, *info = NULL;
         size_t n = 0, in = 0;
         uint32_t off, size;
-        snprintf(p, sizeof(p), HOSTS_DIR "/%s/main.npdm", ents[i].name);
+        snprintf(p, sizeof(p), "%s/%s/main.npdm", HOSTS_DIR, ents[i].name);
         bool ok = read_blob(VFS_SD, p, 0x4000, (void **)&npdm, &n);
-        snprintf(p, sizeof(p), HOSTS_DIR "/%s/codeinfo.bin", ents[i].name);
+        snprintf(p, sizeof(p), "%s/%s/codeinfo.bin", HOSTS_DIR, ents[i].name);
         ok = ok && read_blob(VFS_SD, p, 0x1000, (void **)&info, &in) && in == 0x1a4;
         if (ok) seen++;
         ok = ok && npdm_acid_key_bits(npdm, n) == 3072 && npdm_host_ok(npdm, n, id, info, in, w, sizeof(w)) &&
@@ -793,7 +919,7 @@ static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size
             memcpy(d->info, info, sizeof(d->info));
             npdm = NULL;
             snprintf(d->name, sizeof(d->name), "%s", ents[i].name);
-            snprintf(p, sizeof(p), HOSTS_DIR "/%s/host.ini", ents[i].name);
+            snprintf(p, sizeof(p), "%s/%s/host.ini", HOSTS_DIR, ents[i].name);
             char *ini = read_text(VFS_SD, p, 4096), *nm = ini ? strstr(ini, "name=") : NULL;
             if (nm && (nm == ini || nm[-1] == '\n')) {
                 nm += 5;
@@ -809,11 +935,15 @@ static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size
     free(ents);
     if (d->npdm) return true;
     snprintf(why, whyn, seen ? "None of the Switch 2 hosts SeedSwap knows can sign for this game."
-                             : "A Switch 2 game from a dump needs a Switch 2 host to start from HOME. Add one in Hosts (-) "
-                               "and start it once, then try again.");
+                             : "A Switch 2 game from a dump needs a Switch 2 host to start from HOME. Add one in Hosts (-). "
+                               "If SeedSwap still can't read it, turn on signature patches by adding a Switch 1 game to "
+                               "HOME, start the host once and try again.");
     return false;
 }
 
+// The game's main.npdm with the donor's ACID, in the installed NCA: the changed bytes go in as a delta, then
+// the ExeFS hash table entries of their blocks, the section's master hash and the header's hash of the section
+// header. 1 = done, 0 = it is the donor's already, -1 = error (err).
 static int donor_npdm(Nca *n, uint8_t h[0xc00], Deltas *ds, const Donor *d, char *err, size_t errn) {
     NcaSection s;
     uint64_t at, size;
@@ -833,6 +963,9 @@ static int donor_npdm(Nca *n, uint8_t h[0xc00], Deltas *ds, const Donor *d, char
     }
     memcpy(cur, old, (size_t)size);
     memcpy(cur + off, d->npdm + off, len);
+    // The META header goes with the ACID: the host's, with the game's process fields (as the host route starts
+    // games) and the game's own ACI0 and ACID places. Switch 2 games set META 0x13 (Bananza 3, Pokopia 4; 0 in
+    // every system module), which an ACID from another game may need to match.
     uint8_t *meta = NULL;
     if (!npdm_for_game(d->npdm, d->n, old, (size_t)size, &meta)) {
         snprintf(err, errn, "Not enough memory.");
@@ -840,6 +973,14 @@ static int donor_npdm(Nca *n, uint8_t h[0xc00], Deltas *ds, const Donor *d, char
     }
     memcpy(cur, meta, 0x70);
     free(meta);
+    // The game's own ACI0 stays, but its kernel version and the like must match the new ACID (npdm_fit_acid)
+    char fit[200];
+    int fitted = npdm_fit_acid(cur, (size_t)size, fit, sizeof(fit));
+    if (fitted < 0) {
+        snprintf(err, errn, "%s", layout);
+        goto done;
+    }
+    if (fitted) app_log("HOME: main.npdm made to fit %s's signature: %s", d->name, fit);
     if (!memcmp(cur, old, (size_t)size)) {
         r = 0;
         goto done;
@@ -879,6 +1020,7 @@ static int donor_npdm(Nca *n, uint8_t h[0xc00], Deltas *ds, const Donor *d, char
             snprintf(err, errn, "The game's code section fails its own checksums.");
             goto done;
         }
+        // this block's bytes of the new NPDM
         uint64_t bstart = pfs_off + b * bs, lo = at > bstart ? at : bstart;
         uint64_t hi = at + size < bstart + pl ? at + size : bstart + pl;
         if (lo < hi) memcpy(piece + (lo - bstart), cur + (lo - at), (size_t)(hi - lo));
@@ -901,6 +1043,25 @@ done:
     return r;
 }
 
+// Marks a program NCA's header for SeedSwap's plugin (sigcmd.h SIGCMD_CV_*): FS then hands Loader sig (0x100 or
+// 0x180 bytes) and hash in place of the header's own second signature and hash. The signature goes where FS
+// reads it: a 0x100-byte one in the second signature's place, a 0x180-byte one ending where that ends. The
+// first signature, which FS's patched check no longer needs, makes room for the mark.
+static void mark_header(uint8_t h[0xc00], const uint8_t *sig, uint32_t size, const uint8_t hash[32]) {
+    uint32_t at = 0x200 - size;
+    memmove(h + at, sig, size);
+    memset(h, 0, at);
+    memcpy(h, SIGCMD_CV_MAGIC, 8);
+    wr32(h + SIGCMD_CV_PLACE, at);
+    wr32(h + SIGCMD_CV_PLACE + 4, size);
+    fsha256(h + 0x200, 0x200, h + SIGCMD_CV_BOUND);
+    memcpy(h + SIGCMD_CV_HASH, hash, 32);
+}
+
+static int ph_write(void *placeholder, uint64_t off, const void *buf, size_t n) {
+    return home_placeholder_write(placeholder, (int64_t)off, buf, n);
+}
+
 static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *stopped, char *err, size_t errn) {
     Item *it = &j->items[index];
     Nca n;
@@ -910,10 +1071,15 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
     int changed = fix_header(&n, h, err, errn);
     if (changed < 0) { nca_close(&n); return false; }
     Deltas ds = {0};
-    if (h[0x205] == NCA_CONTROL && no_bcat(&n, h, &ds)) {
-        changed = 1;
-        app_log("HOME: %s: control data says the game has no BCAT", n.e->name);
-    }
+    char made_up_name[0x200] = "";
+    int control = h[0x205] == NCA_CONTROL ? control_fix(&n, h, &ds, made_up_name) : 0;
+    if (control) changed = 1;
+    if (control & CONTROL_NO_BCAT) app_log("HOME: %s: control data says the game has no BCAT", n.e->name);
+    if (control & CONTROL_SAVE)
+        app_log("HOME: %s: control data had no save sizes; account save 256 MiB, journal 128 MiB, temporary storage "
+                "128 MiB", n.e->name);
+    if (control & CONTROL_NAME) app_log("HOME: %s: made-up game name spaced: \"%s\"", n.e->name, made_up_name);
+    if (control & CONTROL_CLIPS) app_log("HOME: %s: control data had video clips off; now on", n.e->name);
     bool signed_by_donor = false;
     if (it->plain && h[0x205] == NCA_PROGRAM && j->donor.npdm && (rd64(h + 0x210) >> 56) == 0x04) {
         int r = donor_npdm(&n, h, &ds, &j->donor, err, errn);
@@ -929,11 +1095,33 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
         CodeInfo *ci = &j->infos[j->info_count++];
         ci->program = rd64(h + 0x210);
         memset(ci->entry, 0, sizeof(ci->entry));
-        fsha256(h + 0x200, 0x200, ci->entry);
+        fsha256(h + 0x200, 0x200, ci->entry);   // the hash FS computes for the header as installed
         if (signed_by_donor)
-            memcpy(ci->entry + 0x20, j->donor.info, 0x1a4);
+            memcpy(ci->entry + 0x20, j->donor.info, 0x1a4);   // the host's own code data, flag 1
         else
             fsha256(h + 0x200, 0x200, ci->entry + 0x20 + 0x180);
+    }
+    // What Loader checks the program with: the host's signature and header hash, or the dump's own header's
+    // when SeedSwap changed the header. FS hands Loader the installed header's own, so the header is marked
+    // when those differ (SeedSwap's plugin; the HEN of ouncebrew/kaihen#34 reads the code info file instead).
+    if (h[0x205] == NCA_PROGRAM && (signed_by_donor || it->plain || changed)) {
+        const uint8_t *sig = n.header + 0x100;
+        uint32_t size = 0x100;
+        uint8_t hash[32], now[32];
+        if (signed_by_donor) {
+            sig = j->donor.info;
+            for (int k = 0x100; k < 0x180; k++)   // a 3072-bit key's signature fills 0x180 bytes
+                if (j->donor.info[k]) size = 0x180;
+            memcpy(hash, j->donor.info + 0x180, 32);
+        } else {
+            fsha256(n.header + 0x200, 0x200, hash);
+        }
+        fsha256(h + 0x200, 0x200, now);
+        if (size != 0x100 || memcmp(hash, now, 32) || memcmp(sig, h + 0x100, 0x100)) {
+            mark_header(h, sig, size, hash);
+            app_log("HOME: %s: header marked for the plugin (%s signature, 0x%x bytes)", n.e->name,
+                    signed_by_donor ? j->donor.name : "the dump's", size);
+        }
     }
     if (it->plain) {
         changed = 1;
@@ -960,13 +1148,16 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
         nca_close(&n);
         return false;
     }
-    uint8_t *buf = malloc(CHUNK);
-    bool ok = buf != NULL;
+    // read (and changed) here, written into the placeholder by the writer thread meanwhile
+    Wb *w = wb_start(ph_write, ph, home_last_error, CHUNK);
+    bool ok = w != NULL;
     if (!ok) snprintf(err, errn, "Not enough memory.");
     char text[80];
     snprintf(text, sizeof(text), "Copying game data (%d of %d)", index + 1, j->item_count);
+    uint64_t t0 = plat_ms();
     for (uint64_t off = 0; ok && off < n.size;) {
         size_t k = n.size - off < CHUNK ? (size_t)(n.size - off) : CHUNK;
+        uint8_t *buf = wb_buf(w);
         if (!nca_read_raw(&n, off, buf, k)) {
             snprintf(err, errn, "The dump could not be read (%s).", vfs_last_error());
             ok = false;
@@ -974,8 +1165,8 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
         }
         deltas_apply(&ds, off, buf, k);
         if (!off && changed) memcpy(buf, enc, k < sizeof(enc) ? k : sizeof(enc));
-        if (home_placeholder_write(ph, (int64_t)off, buf, k)) {
-            snprintf(err, errn, "Writing the game data failed (%s).", home_last_error());
+        if (!wb_put(w, off, k)) {
+            snprintf(err, errn, "Writing the game data failed (%s).", wb_error(w));
             ok = false;
             break;
         }
@@ -987,7 +1178,17 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
             ok = false;
         }
     }
-    free(buf);
+    if (ok && !wb_finish(w)) {
+        snprintf(err, errn, "Writing the game data failed (%s).", wb_error(w));
+        ok = false;
+    }
+    if (ok) {
+        uint64_t ms = plat_ms() - t0;
+        app_log("HOME: %s copied in %.1f s (%.0f MB/s), %s, waited %.1f s for the card", n.e->name, (double)ms / 1000,
+                ms ? (double)n.size / 1e3 / (double)ms : 0.0, wb_threaded(w) ? "written behind" : "written in one thread",
+                (double)wb_wait_ms(w) / 1000);
+    }
+    wb_free(w);   // the writer is done with the placeholder after this
     deltas_free(&ds);
     nca_close(&n);
     if (ok && home_content_register(it->id, ph)) {
@@ -1023,7 +1224,14 @@ static uint8_t *meta_blob(const Job *j, const Meta *m, size_t *size) {
     wr16(b + 2, (uint16_t)(kept + 1));
     wr16(b + 4, metas);
     b[6] = c[0x14];   // attributes
-    bool s2 = (rd64(c) >> 56) == 0x04;
+    // [17.0.0+] the platform: 0 Nx, 1 Ounce (Switch 2). Switch 2 dumps rebuilt from snapshots say 0 here too; a
+    // Switch 2 title gets 1. Content attributes stay as dumped (Switch 2 containers 1, the meta NCA's own entry
+    // then too). A Switch 2 game dumped in the Switch 1 format keeps 0: ns compares the platform with what FS
+    // reports for the program (0 for attributes 0) and, as they differ, hands Loader the launch form that starts
+    // it (console 2026-11-28; with attributes 1 on every content Loader refused it, 2009-0004). Loader then opens
+    // the code with attributes 1, which the loader's NCA.Reader hook serves.
+    bool s2 = (rd64(c) >> 56) == 0x04, s2_container = false;
+    for (unsigned r = 0; r < records; r++) s2_container |= c[0x20 + ext + 0x38 * r + 0x20 + 0x15] != 0;
     b[7] = c[0xd] ? c[0xd] : s2 ? 1 : 0;
     memcpy(b + 8, c + 0x20, ext);
     uint8_t *info = b + 8 + ext;
@@ -1031,13 +1239,12 @@ static uint8_t *meta_blob(const Job *j, const Meta *m, size_t *size) {
     memcpy(info, mi->id, 16);
     wr32(info + 0x10, (uint32_t)mi->size);
     info[0x14] = (uint8_t)(mi->size >> 32);
-    if (s2) info[0x15] = 1;
-    info += 0x18;
+    if (s2_container) info[0x15] = 1;
+    info += 0x18;   // type (meta) and id offset stay 0
     for (unsigned r = 0; r < records; r++) {
         const uint8_t *rec = c + 0x20 + ext + 0x38 * r;
         if (rec[0x36] == 6) continue;
         memcpy(info, rec + 0x20, 0x18);
-        if (s2 && !info[0x15]) info[0x15] = 1;
         info += 0x18;
     }
     memcpy(info, c + 0x20 + ext + 0x38 * (size_t)records, 0x10 * (size_t)metas + data);
@@ -1045,35 +1252,92 @@ static uint8_t *meta_blob(const Job *j, const Meta *m, size_t *size) {
     return b;
 }
 
+// kaiHEN's code_verification.bin (klfs.h) for each folder the programs run from: the records of every program
+// in it, one after another.
 static bool write_codeinfos(const Job *j, char *err, size_t errn) {
-    if (!j->info_count) return true;
-    if (!mkdirs(VFS_SD, HOME_CODEINFO_DIR)) {
-        snprintf(err, errn, "%s cannot be made (%s).", HOME_CODEINFO_DIR, vfs_last_error());
-        return false;
-    }
     for (int p = 0; p < j->program_count; p++) {
-        uint8_t data[8 + 4 * CODEINFO_ENTRY];
+        const uint64_t folder = j->programs[p] & ~0xfffull;
+        bool before = false;
+        for (int k = 0; k < p; k++) before |= (j->programs[k] & ~0xfffull) == folder;
+        if (before) continue;
+        uint8_t data[MAX_CODEINFO * CODEINFO_ENTRY];
         int count = 0;
-        for (int i = 0; i < j->info_count && count < 4; i++)
-            if (j->infos[i].program == j->programs[p]) memcpy(data + 8 + CODEINFO_ENTRY * count++, j->infos[i].entry, CODEINFO_ENTRY);
+        for (int i = 0; i < j->info_count; i++)
+            if ((j->infos[i].program & ~0xfffull) == folder)
+                memcpy(data + CODEINFO_ENTRY * count++, j->infos[i].entry, CODEINFO_ENTRY);
         if (!count) continue;
-        memcpy(data, "SSCI", 4);
-        data[4] = 2;
-        data[5] = (uint8_t)count;
-        data[6] = data[7] = 0;
-        char path[96];
-        codeinfo_path(j->programs[p], path, sizeof(path));
-        size_t n = 8 + (size_t)count * CODEINFO_ENTRY;
-        if (vfs_stat(VFS_SD, path, NULL, NULL) == 0) vfs_delete(VFS_SD, path);
-        VfsFile *f = vfs_create(VFS_SD, path, (int64_t)n) == 0 ? vfs_open(VFS_SD, path, true) : NULL;
-        bool ok = f && vfs_write(f, 0, data, n) == 0 && vfs_flush(f) == 0;
-        if (f) vfs_close(f);
-        if (!ok) {
+        char path[128], dir[64];
+        klfs_dir(folder, dir, sizeof(dir));
+        klfs_code_verification_path(folder, path, sizeof(path));
+        if (!mkdirs(VFS_SD, dir) || !write_whole(path, data, (size_t)count * CODEINFO_ENTRY)) {
             snprintf(err, errn, "%s cannot be written (%s).", path, vfs_last_error());
             return false;
         }
     }
     return true;
+}
+
+static bool g_adopted;   // every HOME entry of the old loader has its code_verification.bin
+
+bool home_old_codeinfo_needed(void) { return !g_adopted; }
+
+void home_adopt(void) {
+    static bool done;
+    if (done || klfs_level() < 3) return;
+    done = true;
+    bool failed = false;
+    VfsEntry *e = NULL;
+    int count = 0, installs = 0;
+    if (vfs_list(VFS_SD, HOME_DIR, &e, &count)) {
+        g_adopted = vfs_stat(VFS_SD, HOME_DIR, NULL, NULL) != 0;   // no HOME entries at all
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        if (e[i].is_dir || !ends_with(e[i].name, ".ini")) continue;
+        char path[300];
+        snprintf(path, sizeof(path), "%s/%s", HOME_DIR, e[i].name);
+        char *t = read_text(VFS_SD, path, 64 * 1024);
+        if (!t) continue;
+        installs++;
+        // the old loader's files: "SSCI", u8 2, u8 count, 2 zero bytes, then the same records
+        uint8_t data[KLFS_VERIFICATION_MAX * CODEINFO_ENTRY];
+        int records = 0;
+        uint64_t first = 0;
+        for (const char *l = t; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+            if (strncmp(l, "codeinfo=", 9)) continue;
+            uint64_t program = strtoull(l + 9, NULL, 16);
+            void *old = NULL;
+            size_t on = 0;
+            old_codeinfo_path(program, path, sizeof(path));
+            if (!read_blob(VFS_SD, path, 8 + 4 * CODEINFO_ENTRY, &old, &on)) continue;
+            const uint8_t *o = old;
+            if (on >= 8 && !memcmp(o, "SSCI", 4) && o[4] == 2 && 8 + (size_t)o[5] * CODEINFO_ENTRY <= on) {
+                if (!first) first = program;
+                for (int k = 0; k < o[5] && records < KLFS_VERIFICATION_MAX; k++)
+                    memcpy(data + CODEINFO_ENTRY * records++, o + 8 + CODEINFO_ENTRY * k, CODEINFO_ENTRY);
+            }
+            free(old);
+        }
+        free(t);
+        if (!records) continue;
+        char dir[64];
+        klfs_dir(first, dir, sizeof(dir));
+        klfs_code_verification_path(first, path, sizeof(path));
+        if (vfs_stat(VFS_SD, path, NULL, NULL) == 0) continue;
+        if (mkdirs(VFS_SD, dir) && write_whole(path, data, (size_t)records * CODEINFO_ENTRY))
+            app_log("HOME: %s made from the old loader's files (%d record%s)", path, records, records == 1 ? "" : "s");
+        else {
+            app_log("ERROR HOME: %s could not be written: %s", path, vfs_last_error());
+            failed = true;
+        }
+    }
+    free(e);
+    g_adopted = !failed;
+    if (installs && plat_signature_patches() == 0) {
+        int rc = plat_signature_patches_set(true);
+        if (rc) app_log("ERROR HOME: signature patches could not be turned on (0x%x)", (unsigned)rc);
+        else app_log("HOME: signature patches turned on for the games SeedSwap put on HOME");
+    }
 }
 
 // Opens the console's title storage and checks the title is free (or SeedSwap's own). 1 = SeedSwap's own install
@@ -1103,6 +1367,7 @@ static int check_free(const Job *j, char *err, size_t errn) {
 
 bool home_check(const char *base_path, const char *update_path, const char *keys_path, HomeInstall *out, char *err,
                 size_t errn) {
+    if (!patches_ready(err, errn)) return false;
     Job *j = calloc(1, sizeof(Job));
     if (!j) { snprintf(err, errn, "Not enough memory."); return false; }
     bool ok = job_open(base_path, update_path, keys_path, j, err, errn);
@@ -1129,6 +1394,15 @@ bool home_check(const char *base_path, const char *update_path, const char *keys
 bool home_install(const char *base_path, const char *update_path, const char *keys_path, ProgressFn cb,
                   HomeInstall *out, char *err, size_t errn) {
     if (!home_check(base_path, update_path, keys_path, NULL, err, errn)) return false;
+    if (plat_signature_patches() != 1) {
+        int rc = plat_signature_patches_set(true);
+        if (plat_signature_patches() != 1) {
+            snprintf(err, errn, "Signature patches could not be turned on (0x%x). %s may say why.", (unsigned)rc,
+                     plat_signature_source() == SIGSRC_HEN ? "SD:/kaihen/layeredfs/status.txt" : "SD:" SIGCMD_STATUS_FILE);
+            return false;
+        }
+        app_log("HOME: signature patches turned on%s", rc ? ", but the choice could not be kept" : "");
+    }
     Job *j = calloc(1, sizeof(Job));
     if (!j) { snprintf(err, errn, "Not enough memory."); return false; }
     if (!job_open(base_path, update_path, keys_path, j, err, errn)) { free(j); return false; }

@@ -6,7 +6,7 @@ $(error "Please set DEVKITPRO in your environment")
 endif
 
 TARGET := seedswap
-VERSION := 1.1.0
+VERSION := 1.3.0
 ADD_TO_HOME := 1
 BUILD := build
 PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
@@ -24,10 +24,10 @@ all: $(TARGET).nro
 $(BUILD):
 	mkdir -p $@
 
-SOURCES := main ui model util gfx nsp plat_switch font_data compat_game crypto dlcpkg dumpcheck users aoc dlc_game ncz pkg stage fixes compat_words convert hosts home vfs_split
+SOURCES := main ui model util gfx nsp plat_switch font_data compat_game crypto dlcpkg dumpcheck users aoc dlc_game ncz pkg stage fixes compat_words convert mods hosts klfs home vfs_split wb nup nupkg
 COMPAT := a64 nsofile cmpt compat
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(SOURCES))) $(addprefix $(BUILD)/compat_,$(addsuffix .o,$(COMPAT))) \
-    $(BUILD)/stb_impl.o
+    $(BUILD)/stb_impl.o $(BUILD)/zbic.o $(BUILD)/sigplugin.o
 HEADERS := $(wildcard source/*.h) $(wildcard source/compat/*.h)
 
 $(BUILD)/%.o: source/%.c $(HEADERS) | $(BUILD)
@@ -38,9 +38,19 @@ $(BUILD)/%.o: source/%.c $(HEADERS) | $(BUILD)
 $(BUILD)/compat_%.o: source/compat/%.c $(HEADERS) | $(BUILD)
 	$(PREFIX)gcc $(CFLAGS) -O3 -c $< -o $@
 
+# the signature patch plugin, built beforehand with plugin/build.sh
+$(BUILD)/sigplugin.o: source/sigplugin.S plugin/seedswap-sig.nso | $(BUILD)
+	$(PREFIX)gcc $(ARCH) -c $< -o $@
+
 # third-party decoder: no -Werror
 $(BUILD)/stb_impl.o: source/stb_impl.c source/stb_cfg.h | $(BUILD)
 	$(PREFIX)gcc $(filter-out -Werror,$(CFLAGS)) -w -c $< -o $@
+
+# Atmosphere's zstd with ZBIC for Switch 2 code files (third-party: no -Werror); every symbol but zbic_decompress
+# made local, so it does not clash with the zstd library
+$(BUILD)/zbic.o: source/zbic.c source/vendor/zstd-zbic/zstd.inc | $(BUILD)
+	$(PREFIX)gcc $(filter-out -Werror,$(CFLAGS)) -w -c $< -o $@.full
+	$(PREFIX)objcopy --keep-global-symbol=zbic_decompress $@.full $@
 
 $(BUILD)/$(TARGET).elf: $(OBJS)
 	$(PREFIX)gcc $(LDFLAGS) $^ $(LIBS) -o $@

@@ -141,8 +141,14 @@ static long plt32(const Mod *m, uint32_t slot) {
     return -1;
 }
 
-// Stubs of every import whose name equals `name` (or starts with it when prefix): offsets into out.
+// Stubs of every import whose name equals `name` (or starts with it when prefix, and then also holds `contains`
+// when that is given): offsets into out.
+static int stubs_with(const Mod *m, const char *name, bool prefix, const char *contains, long *out, int max);
 static int stubs_of(const Mod *m, const char *name, bool prefix, long *out, int max) {
+    return stubs_with(m, name, prefix, NULL, out, max);
+}
+
+static int stubs_with(const Mod *m, const char *name, bool prefix, const char *contains, long *out, int max) {
     int n = 0;
     size_t len = strlen(name);
     if (m->wide) {
@@ -152,6 +158,7 @@ static int stubs_of(const Mod *m, const char *name, bool prefix, long *out, int 
             if (!r[i].symbol || r[i].symbol >= m->count || sym_value(m, r[i].symbol)) continue;
             const char *s = sym_name(m, r[i].symbol);
             if (prefix ? strncmp(s, name, len) : strcmp(s, name)) continue;
+            if (contains && !strstr(s + len, contains)) continue;
             long stub = plt64(m, r[i].offset);
             if (stub >= 0) out[n++] = stub;
         }
@@ -162,6 +169,7 @@ static int stubs_of(const Mod *m, const char *name, bool prefix, long *out, int 
             if (!sym || sym >= m->count) continue;
             const char *s = sym_name(m, sym);
             if (prefix ? strncmp(s, name, len) : strcmp(s, name)) continue;
+            if (contains && !strstr(s + len, contains)) continue;
             long stub = plt32(m, off);
             if (stub >= 0) out[n++] = stub;
         }
@@ -760,15 +768,147 @@ static bool smo_apply(FixModule *mods, int count, NsoImage *main, NsoImage *sdk,
     return true;
 }
 
+// ---- checks for other games' saves (issue 17)
+// nn::fs::IsSaveDataExisting(ApplicationId, ...) asks FS whether another game's save is there (a demo's, for a
+// bonus). The game's own NPDM lets it open that save; a host's doesn't, and FS refuses (2002-6400) as soon as such
+// a save is on the console. The sdk aborts on that answer, so the game closes at start (Pikmin 4 with its demo's
+// save). Every such call answers "no save" instead: bl -> mov w0, #0 (mov r0, #0); a tail call (b) goes to a
+// "return 0" already in main.
+
+#define APP_ID_ARG "ApplicationId"
+#define MAX_SAVE_STUBS 8
+
+typedef struct {
+    uint32_t at;
+    bool link;
+} Site;
+
+// Calls (bl) and tail calls (b) to target anywhere in the text.
+static int branches_to(const NsoImage *nso, bool wide, long target, Site *out, int max) {
+    int n = 0;
+    for (uint32_t at = 0; at + 4 <= nso->size[0]; at += 4) {
+        uint32_t w = rd32(nso->image + at);
+        int64_t t;
+        bool link;
+        if (wide) {
+            if ((w & 0x7C000000u) != 0x14000000u) continue;
+            link = is_bl64(w);
+            t = branch_target64(w, at);
+        } else {
+            if (w >> 24 != 0xEB && w >> 24 != 0xEA) continue;
+            link = w >> 24 == 0xEB;
+            int32_t imm = (int32_t)(w & 0xFFFFFF);
+            if (imm & 0x800000) imm -= 1 << 24;
+            t = (int64_t)at + 8 + (int64_t)imm * 4;
+        }
+        if (t != target) continue;
+        if (n < max) out[n] = (Site){at, link};
+        n++;
+    }
+    return n;
+}
+
+// Where main returns 0 straight away (mov w0, #0 / mov w0, wzr then ret; mov r0, #0 then bx lr), -1 if nowhere.
+static long return_zero(const NsoImage *nso, bool wide) {
+    for (uint32_t at = 0; at + 8 <= nso->size[0]; at += 4) {
+        uint32_t a = rd32(nso->image + at), b = rd32(nso->image + at + 4);
+        if (wide ? (a == 0x52800000u || a == 0x2A1F03E0u) && b == 0xD65F03C0u : a == 0xE3A00000u && b == 0xE12FFF1Eu)
+            return (long)at;
+    }
+    return -1;
+}
+
+static int save_check_stubs(const NsoImage *main, long *out, int max) {
+    Mod m;
+    if (!mod_open(main, &m)) return -1;
+    return stubs_with(&m, FIX_SAVE_EXISTING, true, APP_ID_ARG, out, max);
+}
+
+bool fixes_checks_other_saves(const NsoImage *main) {
+    long stubs[MAX_SAVE_STUBS];
+    int ns = save_check_stubs(main, stubs, MAX_SAVE_STUBS);
+    bool wide = !nso_is32(main);
+    for (int i = 0; i < ns; i++) {
+        Site s;
+        if (branches_to(main, wide, stubs[i], &s, 1)) return true;
+    }
+    return false;
+}
+
+static bool fix_other_saves(NsoImage *main, const uint64_t *owners, int nowners, FixRecord *r) {
+    long stubs[MAX_SAVE_STUBS];
+    int ns = save_check_stubs(main, stubs, MAX_SAVE_STUBS);
+    if (ns < 0) return not_placed(r, "main's symbols cannot be read");
+    bool wide = !nso_is32(main);
+    long zero = -2;
+    for (int i = 0; i < ns; i++) {
+        Site s[FIX_MAX_CHANGES];
+        int n = branches_to(main, wide, stubs[i], s, FIX_MAX_CHANGES);
+        if (r->count + n > FIX_MAX_CHANGES) return not_placed(r, "main checks for other games' saves in more places than the fix handles");
+        for (int k = 0; k < n; k++) {
+            uint32_t old = rd32(main->image + s[k].at), now;
+            if (s[k].link) {
+                now = wide ? 0x52800000u : 0xE3A00000u;
+                change(r, "main", s[k].at, old, now, wide ? "bl nn::fs::IsSaveDataExisting -> mov w0, #0 (no save)"
+                                                          : "bl nn::fs::IsSaveDataExisting -> mov r0, #0 (no save)");
+                continue;
+            }
+            if (zero == -2) zero = return_zero(main, wide);
+            int64_t off = zero - (int64_t)s[k].at;
+            if (zero < 0 || (wide ? off < -(1ll << 27) || off >= 1ll << 27 : off - 8 < -(1ll << 25) || off - 8 >= 1ll << 25))
+                return not_placed(r, "a tail call to nn::fs::IsSaveDataExisting has no \"return 0\" in reach to go to");
+            now = wide ? branch64(s[k].at, (uint32_t)zero, false) : 0xEA000000u | (uint32_t)(((off - 8) >> 2) & 0xFFFFFF);
+            change(r, "main", s[k].at, old, now, "b nn::fs::IsSaveDataExisting -> b to a \"return 0\" in main (no save)");
+        }
+    }
+    if (!r->count) return not_placed(r, "main does not call nn::fs::IsSaveDataExisting for another game");
+    size_t k = (size_t)snprintf(r->note, sizeof(r->note), "other games' saves it may check: ");
+    for (int i = 0; i < nowners && k + 20 < sizeof(r->note); i++)
+        k += (size_t)snprintf(r->note + k, sizeof(r->note) - k, "%s%016llx", i ? ", " : "", (unsigned long long)owners[i]);
+    return true;
+}
+
+// ---- Minecraft Dungeons II 1.1.3.0 (issue 17): the two changes it ran with on a console
+// Its control data asks for 63 MiB of cache storage; a host has none, so nn::fs::MountCacheStorage("cache") gives
+// 2002-1002 and the sdk aborts. At main+0x694c, in UE5's FSwitchPlatformFile::MountCacheStorage, cbz w19 becomes b:
+// the engine's own path for CacheDataSizeKB == 0 (no cache storage). At main+0x52c5a58 a b takes the engine's
+// UNoInternetPrimaryLoginFlow, so a console with network but no Nintendo account service doesn't stop at the online
+// login (2--0021). The code is checked only at the first place; both are this build's own addresses.
+
+#define MD2_BUILD "c6b32f4d3d4243ff190b082b4f6aea18"
+
+static bool md2(NsoImage *main, const char *build, FixRecord *r) {
+    if (nso_is32(main)) return not_placed(r, "this fix is for the 64-bit game");
+    if (strcmp(build, MD2_BUILD))
+        return not_placed(r, "made for main build c6b32f4d (version 1.1.3.0); this build's code was not checked");
+    const uint32_t cache = 0x694c, cache_to = 0x686c, login = 0x52c5a58, login_to = 0x52c5b8c;
+    if (login + 4 > main->size[0]) return not_placed(r, "main is shorter than this build's");
+    uint32_t w = rd32(main->image + cache);
+    int64_t imm = (w >> 5) & 0x7FFFF;
+    if (imm & 0x40000) imm -= 1 << 19;
+    if ((w & 0x7F00001Fu) != 0x34000013u || (int64_t)cache + imm * 4 != cache_to)
+        return not_placed(r, "main+0x694c is not the cbz w19 the fix expects");
+    change(r, "main", cache, w, branch64(cache, cache_to, false),
+           "cbz w19 -> b: the engine's path for no cache storage (CacheDataSizeKB == 0)");
+    change(r, "main", login, rd32(main->image + login), branch64(login, login_to, false),
+           "b: the engine's offline login (UNoInternetPrimaryLoginFlow)");
+    return true;
+}
+
 // ---- the table
 
 typedef struct {
     const char *id, *title;
-    uint64_t program;
+    uint64_t program;          // 0: every game whose code it finds
     const char *builds[3][2];  // main build ID (32 hex digits) -> what was seen
 } FixDef;
 
 static const FixDef FIXES[] = {
+    {"other-game-saves", "Checks for other games' saves (a demo's) answer \"no save\"", 0,
+     {{"060f827bd2b38703e9ea11e3210d89bc", "Pikmin 4 1.1.1: main+0x21311f8, runs on a console with it (issue 17)"},
+      {"d467f5ad367bbee88c51f8c468143cf2", "Pikmin 3 Deluxe 1.1.3 and 1.2.0: main+0x5490 and main+0xe5f4a0"}}},
+    {"md2-cache-storage", "Minecraft Dungeons II: no cache storage, offline login", 0x0100a7c01b792000ull,
+     {{MD2_BUILD, "1.1.3.0: runs on a console with these two changes (issue 17)"}}},
     {"mk8dx-device-save", "Mario Kart 8 Deluxe: device save redirected to the account save", 0x0100152000022000ull,
      {{"b5c39b5b7c62a88ec25fa897858c874e", "v0 (32-bit): runs on the console with this fix (2026-11-20)"},
       {"158c0c7399aabd7bf83795c2ef3484c7", "v1507328 (64-bit): runs on the console with this fix, Grand Prix included "
@@ -777,7 +917,8 @@ static const FixDef FIXES[] = {
      0x0100000000010000ull, {{"3ca12dfaaf9c82da064d1698df79cda1", "v0 (1.0.0): runs on the console with this fix (2026-11-21)"}}},
 };
 
-int fixes_apply(uint64_t program_id, FixModule *modules, int count, FixRecord *out, int max, unsigned *changed) {
+int fixes_apply(uint64_t program_id, const uint64_t *other_saves, int nother, FixModule *modules, int count,
+                FixRecord *out, int max, unsigned *changed) {
     *changed = 0;
     NsoImage *main = NULL, *sdk = NULL;
     int main_i = -1;
@@ -791,11 +932,13 @@ int fixes_apply(uint64_t program_id, FixModule *modules, int count, FixRecord *o
     int n = 0;
     for (size_t k = 0; k < sizeof(FIXES) / sizeof(FIXES[0]) && n < max; k++) {
         const FixDef *d = &FIXES[k];
-        if (d->program != program_id) continue;
+        bool any = !d->program;
+        if (any ? nother <= 0 || !main || !fixes_checks_other_saves(main) : d->program != program_id) continue;
         FixRecord *r = &out[n++];
         memset(r, 0, sizeof(*r));
         snprintf(r->id, sizeof(r->id), "%s", d->id);
         snprintf(r->title, sizeof(r->title), "%s", d->title);
+        r->any_game = any;
         if (!main) {
             not_placed(r, "the game has no main module");
             continue;
@@ -812,7 +955,9 @@ int fixes_apply(uint64_t program_id, FixModule *modules, int count, FixRecord *o
         }
         memcpy(saved, main->image, (size_t)main->image_size);
         bool ok;
-        if (!strcmp(d->id, "mk8dx-device-save")) ok = nso_is32(main) ? mk8_32(main, r) : mk8_64(main, r);
+        if (!strcmp(d->id, "other-game-saves")) ok = fix_other_saves(main, other_saves, nother, r);
+        else if (!strcmp(d->id, "md2-cache-storage")) ok = md2(main, r->build, r);
+        else if (!strcmp(d->id, "mk8dx-device-save")) ok = nso_is32(main) ? mk8_32(main, r) : mk8_64(main, r);
         else ok = sdk ? smo_apply(modules, count, main, sdk, r) : not_placed(r, "the game has no sdk module");
         if (ok) {
             for (int c = 0; c < r->count; c++) wr32(main->image + r->changes[c].addr, r->changes[c].new_word);

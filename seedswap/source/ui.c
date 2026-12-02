@@ -10,44 +10,67 @@
 #include "gfx.h"
 #include "model.h"
 #include "nsp.h"
+#include "nup.h"
+#include "nupkg.h"
 #include "users.h"
 #include "util.h"
 
-// ---- theme
-#define C_BG_TOP HEX(0x1b2133)
-#define C_BG_BOT HEX(0x0c0f16)
-#define C_PANEL RGBA(255, 255, 255, 13)
-#define C_PANEL2 RGBA(255, 255, 255, 22)
-#define C_LINE RGBA(255, 255, 255, 24)
-#define C_SEL HEX(0x28324c)
-#define C_ACCENT HEX(0x7bd389)
-#define C_ACCENT_DK HEX(0x10301c)
-#define C_TEXT HEX(0xedf0f7)
-#define C_DIM HEX(0xa3abc0)
-#define C_FAINT HEX(0x6b7591)
-#define C_WARN HEX(0xf2c14e)
-#define C_BAD HEX(0xef6f6c)
-#define C_INFO HEX(0x7ab8f5)
-#define C_DARK HEX(0x111522)
+// ---- theme: dark and flat like the Switch 2's menus, in SeedSwap's own colours (seed green, teal, sky
+// blue), with a soft glow around the selected row
+#define C_BG_TOP HEX(0x1d2022)
+#define C_BG HEX(0x17191a)
+#define C_PANEL RGBA(255, 255, 255, 9)
+#define C_PANEL2 RGBA(255, 255, 255, 18)
+#define C_LINE HEX(0x3a3e40)
+#define C_RULE HEX(0x4a4f52)
+#define C_SEL HEX(0x1f2a27)
+#define C_SEL_DLG HEX(0x2f3a37)
+#define C_DLG HEX(0x26292b)
+#define C_ACCENT HEX(0x3ddc97)
+#define C_ACCENT_DK HEX(0x0b2a1d)
+#define C_GOOD HEX(0x3ddc97)
+#define C_TEXT HEX(0xffffff)
+#define C_DIM HEX(0xa4a4a6)
+#define C_FAINT HEX(0x76767a)
+#define C_WARN HEX(0xffb84a)
+#define C_BAD HEX(0xff6b6b)
+#define C_INFO HEX(0x9aa7ff)
+#define C_DARK HEX(0x17191a)
+#define C_SCROLL HEX(0x5c6266)
 
-enum { TAB_LIBRARY, TAB_CONVERT, TAB_SAVES, TAB_LOG, TAB_COUNT };
-static const char *TAB_NAMES[TAB_COUNT] = {"Library", "Convert", "Saves", "Log"};
+// the selected row's frame, from its left edge clockwise: green into blue on the right and back
+static const Color SEL_RING[] = {HEX(0x3ddc97), HEX(0x40d9c6), HEX(0x4cc3ff), HEX(0x7ea6ff), HEX(0x4cc3ff),
+                                 HEX(0x40d9c6)};
+#define SEL_RING_N ((int)(sizeof(SEL_RING) / sizeof(*SEL_RING)))
+
+enum { TAB_LIBRARY, TAB_CONVERT, TAB_SAVES, TAB_MODS, TAB_LOG, TAB_COUNT };
+static const char *TAB_NAMES[TAB_COUNT] = {"Library", "Convert", "Saves", "Mods", "Log"};
 typedef enum { DLG_NONE, DLG_CONFIRM, DLG_MESSAGE, DLG_PROGRESS, DLG_CHOOSE, DLG_USERS, DLG_HOSTS } DlgKind;
 typedef enum {
     ACT_NONE, ACT_SWITCH, ACT_BACKUP, ACT_RESTORE, ACT_COMPAT, ACT_COMPAT_REVERT, ACT_DLC_ADD, ACT_DLC_REMOVE, ACT_CONVERT,
-    ACT_DELETE_DUMPS, ACT_SET_USER, ACT_ADD_HOST, ACT_MOVE, ACT_HOME_ADD, ACT_HOME_REMOVE
+    ACT_DELETE_DUMPS, ACT_SET_USER, ACT_ADD_HOST, ACT_MOVE, ACT_HOME_ADD, ACT_HOME_REMOVE, ACT_MODS_APPLY,
+    ACT_DELETE_GAME
 } Action;
 
 #define DEL_MAX 104   // a game's base and update, or up to AOC_MAX_ADD_ONS DLC dumps
 
 typedef struct { bool app; int i; } HostRow;   // a row of the host list: a host, or an installed game
+typedef struct { int game, mod; } ModRow;      // a row of the Mods page: a game's mod (-1: mods whose folder is gone)
 
+// the header rule, the footer rule, the page list on the left, then the content: a list and its details
+#define HEAD_Y 86
+#define FOOT_Y 648
+#define EDGE_X 30
+#define EDGE_W 1220
+#define SIDE_X 44
+#define SIDE_W 206
 #define LIST_Y 100
-#define LIST_H 552
-#define LEFT_X 32
-#define LEFT_W 536
-#define RIGHT_X 588
-#define RIGHT_W 660
+#define LIST_H 540
+#define LEFT_X 280
+#define LEFT_W 430
+#define RIGHT_X 730
+#define RIGHT_W 520
+#define INFO_H 38
 
 static struct {
     Library lib;
@@ -68,6 +91,7 @@ static struct {
     char *log;
     int log_lines, log_scroll;
     char keys_path[48];
+    const char *title_keys;   // title.keys' path, NULL when the card has none (optional)
     bool auto_compat;   // look at the active game's Nintendo patches once, at start
     bool compat_auto_run;  // the running ACT_COMPAT was started by SeedSwap, not by a button
     ConvertPlan plan;      // the dumps being converted
@@ -76,10 +100,14 @@ static struct {
     char home_base[320], home_update[320];   // the dumps the Add to HOME dialog installs
     HomeInstall home;      // what it installs (home_check)
     bool home_ours;        // SeedSwap added this game to HOME before (X removes it)
+    char home_stub[96];    // the package made from a .nup for the dialog (nupkg.h); deleted when it closes
+    char home_nup[320];    // that .nup: X on it also adds the game to the library and switches it in
     char del_paths[DEL_MAX][320];  // the dumps a finished conversion or DLC add offers to delete
     int del_n;
     bool del_dlc;            // they are DLC dumps
     int64_t del_bytes;
+    bool del_saves_offer;    // the game being deleted has saves: X deletes them too
+    bool del_saves;          // and X was pressed
     UserRow users[USERS_MAX];  // the play-user list (users.h)
     int user_count, user_sel;
     // the host list (-): the hosts, then the installed games that could become one
@@ -87,6 +115,15 @@ static struct {
     int host_row_count, host_sel, host_top;
     AppEntry apps[64];         // installed games that could become a host
     int app_count;
+    // the Mods page, read when it is opened: each game's mods, then one row per mod
+    // rows of a game kaiHEN serves as itself have game = MAX_GAMES + its index in ktitles
+    ModSet mod_sets[MAX_GAMES + KAIHEN_TITLES_MAX];
+    ModRow mod_rows[(MAX_GAMES + KAIHEN_TITLES_MAX) * MODS_MAX];
+    int mod_row_count;
+    bool mods_loaded;
+    KaihenTitle ktitles[KAIHEN_TITLES_MAX];
+    Game kgames[KAIHEN_TITLES_MAX];   // their names and IDs, for the rows
+    int ktitle_count;
 } U;
 
 // ---- small helpers
@@ -101,21 +138,34 @@ static void text_center(int font, Rect r, Color c, const char *s) {
     gfx_text(font, r.x + (r.w - gfx_text_width(font, s)) / 2, r.y + (r.h - gfx_line_height(font)) / 2, c, s);
 }
 
-static int glyph_w(const char *btn) { return strlen(btn) == 1 && btn[0] != 'L' && btn[0] != 'R' ? 28 : 16 + gfx_text_width(FONT_SMALL, btn); }
+static Color tint(Color c, unsigned a) { return (c & 0x00ffffffu) | ((Color)a << 24); }
 
-static int button_glyph(int x, int y, const char *btn, Color bg) {
+// button glyphs, 30 high: the face buttons round, the shoulder buttons rounded squares, "LR" both shoulders
+static bool face_button(const char *btn) { return strlen(btn) == 1 && btn[0] != 'L' && btn[0] != 'R'; }
+
+static int glyph_w(const char *btn) {
+    if (!strcmp(btn, "LR")) return 2 * glyph_w("L") + 6;
+    return face_button(btn) ? 30 : 18 + gfx_text_width(FONT_BODY_BOLD, btn);
+}
+
+static int button_glyph(int x, int y, const char *btn, Color bg, Color fg) {
+    if (!strcmp(btn, "LR")) {
+        int w = button_glyph(x, y, "L", bg, fg);
+        return w + 6 + button_glyph(x + w + 6, y, "R", bg, fg);
+    }
     int w = glyph_w(btn);
-    Rect r = {x, y, w, 28};
-    gfx_round(r, 14, bg);
-    text_center(FONT_SMALL, (Rect){r.x, r.y - 1, r.w, r.h}, C_DARK, btn);
+    Rect r = {x, y, w, 30};
+    gfx_round(r, face_button(btn) ? 15 : 8, bg);
+    text_center(FONT_BODY_BOLD, (Rect){r.x, r.y - 1, r.w, r.h}, fg, btn);
     return w;
 }
 
-static int hint_w(const char *btn, const char *label) { return glyph_w(btn) + 8 + gfx_text_width(FONT_SMALL, label); }
+static int hint_w(const char *btn, const char *label) { return glyph_w(btn) + 10 + gfx_text_width(FONT_BODY, label); }
 
+// y: the glyph's top
 static int hint(int x, int y, const char *btn, const char *label) {
-    int w = button_glyph(x, y, btn, C_TEXT);
-    gfx_text(FONT_SMALL, x + w + 8, y + 2, C_DIM, label);
+    int w = button_glyph(x, y, btn, C_TEXT, C_DARK);
+    gfx_text(FONT_BODY, x + w + 10, y + (30 - gfx_line_height(FONT_BODY)) / 2, C_TEXT, label);
     return hint_w(btn, label);
 }
 
@@ -124,6 +174,35 @@ static int pill(int x, int y, const char *text, Color bg, Color fg) {
     gfx_round((Rect){x, y, w, 28}, 14, bg);
     gfx_text(FONT_SMALL, x + 11, y + 2, fg, text);
     return w;
+}
+
+// the selected row: a faint glow fading out around it, a lighter fill, the coloured frame
+static void sel_frame(Rect r, Color fill) {
+    for (int d = 3; d >= 1; d--) {
+        Color glow[SEL_RING_N];
+        for (int i = 0; i < SEL_RING_N; i++) glow[i] = tint(SEL_RING[i], (unsigned)(16 * (4 - d)));
+        gfx_round_outline_conic((Rect){r.x - d, r.y - d, r.w + 2 * d, r.h + 2 * d}, 14 + d, 1, glow, SEL_RING_N);
+    }
+    gfx_round(r, 14, fill);
+    gfx_round_outline_conic(r, 14, 3, SEL_RING, SEL_RING_N);
+}
+
+// a row of a dialog's list: a card, framed when selected (dim when it can't be chosen)
+static void card_row(Rect r, bool sel, bool off) {
+    if (!sel) gfx_round(r, 14, C_PANEL2);
+    else if (off) {
+        gfx_round(r, 14, C_SEL_DLG);
+        gfx_round_outline(r, 14, 2, C_FAINT);
+    } else sel_frame(r, C_SEL_DLG);
+}
+
+// the rules between a list's rows (none next to the selected row) and the selected row's frame
+static void list_rows(Rect area, int rowh, int first, int count, int per, int sel) {
+    int n = count - first < per ? count - first : per;
+    for (int k = 0; k + 1 < n; k++)
+        if (first + k != sel && first + k + 1 != sel)
+            gfx_fill((Rect){area.x + 14, area.y + (k + 1) * rowh - 1, area.w - 28, 1}, C_LINE);
+    if (sel >= first && sel < first + n) sel_frame((Rect){area.x, area.y + (sel - first) * rowh, area.w, rowh}, C_SEL);
 }
 
 static uint32_t hash_str(const char *s) {
@@ -145,7 +224,7 @@ static void initials(const char *name, char out[4]) {
 
 static void game_icon(const Game *g, Rect r, bool big) {
     const Image *img = big ? &g->icon_big : &g->icon_small;
-    int rad = big ? 22 : 12;
+    int rad = big ? 16 : 10;
     if (img->px) { gfx_image(img, r, rad, 255); return; }
     static const Color tones[] = {HEX(0x3f6b55), HEX(0x4d5b8a), HEX(0x7a4e6b), HEX(0x80643a), HEX(0x3d6f7a), HEX(0x6a4f8c)};
     Color c = g->builtin ? HEX(0x2f6b45) : tones[hash_str(g->id) % (sizeof(tones) / sizeof(*tones))];
@@ -156,10 +235,10 @@ static void game_icon(const Game *g, Rect r, bool big) {
 }
 
 static void status_style(const Game *g, const char **label, Color *c) {
-    if (g->builtin) { *label = "Host game"; *c = C_ACCENT; return; }
+    if (g->builtin) { *label = "Host game"; *c = C_GOOD; return; }
     if (g->unknown) { *label = "Unrecognised"; *c = C_WARN; return; }
     const char *s = g->status;
-    if (!strcmp(s, "plays")) { *label = "Plays"; *c = C_ACCENT; }
+    if (!strcmp(s, "plays")) { *label = "Plays"; *c = C_GOOD; }
     else if (!strcmp(s, "partial")) { *label = "Partly works"; *c = C_WARN; }
     else if (!strcmp(s, "crashes") || !strcmp(s, "broken")) { *label = "Does not work"; *c = C_BAD; }
     else { *label = "Not tested yet"; *c = C_INFO; }
@@ -177,11 +256,10 @@ static void ensure_visible(int tab, int count, int per_page) {
 static void scrollbar(Rect area, int top, int count, int per_page) {
     if (count <= per_page) return;
     int h = area.h * per_page / count, y = area.y + (area.h - h) * top / (count - per_page);
-    gfx_round((Rect){area.x + area.w + 6, area.y, 4, area.h}, 2, C_PANEL);
-    gfx_round((Rect){area.x + area.w + 6, y, 4, h}, 2, C_FAINT);
+    gfx_round((Rect){area.x + area.w + 6, y, 4, h}, 2, C_SCROLL);
 }
 
-static void panel(Rect r) { gfx_round(r, 18, C_PANEL); }
+static void panel(Rect r) { gfx_round(r, 16, C_PANEL); }
 
 // the add-ons game.ini lists as built in; more than 3 are shown as a number
 static int dlc_count(const Game *g) {
@@ -190,13 +268,17 @@ static int dlc_count(const Game *g) {
     return n;
 }
 
+// a settings-style row, INFO_H high: the name on the left, the value on the right, a rule under it
 static void info_row(int x, int y, int w, const char *key, const char *val, Color vc) {
-    gfx_text(FONT_SMALL, x, y + 2, C_FAINT, key);
-    gfx_text_ellipsis(FONT_BODY, x + 150, y, w - 150, vc, val);
+    gfx_text(FONT_SMALL, x, y + (INFO_H - gfx_line_height(FONT_SMALL)) / 2, C_DIM, key);
+    int vy = y + (INFO_H - gfx_line_height(FONT_BODY)) / 2, room = w - 140, vw = gfx_text_width(FONT_BODY, val);
+    if (vw > room) gfx_text_ellipsis(FONT_BODY, x + 140, vy, room, vc, val);
+    else gfx_text(FONT_BODY, x + w - vw, vy, vc, val);
+    gfx_fill((Rect){x, y + INFO_H - 1, w, 1}, C_LINE);
 }
 
 static void notice(Rect r, Color accent, const char *title, const char *body) {
-    gfx_round(r, 14, RGBA(accent & 0xff, (accent >> 8) & 0xff, (accent >> 16) & 0xff, 30));
+    gfx_round(r, 12, tint(accent, 30));
     gfx_round((Rect){r.x, r.y + 12, 4, r.h - 24}, 2, accent);
     int y = r.y + 12;
     if (title) {
@@ -216,6 +298,20 @@ static void notice_bottom(int x, int bottom, int w, Color accent, const char *ti
     notice((Rect){x, bottom - h, w, h}, accent, title, body);
 }
 
+// mods that are on and usable
+static int mods_on(const ModSet *s) {
+    int n = 0;
+    for (int i = 0; i < s->count; i++) n += s->mods[i].on && !s->mods[i].problem[0];
+    return n;
+}
+
+// a row of the Mods page: a library game's, or (game >= MAX_GAMES) a game kaiHEN serves as itself
+static const KaihenTitle *row_kaihen(int game) { return game >= MAX_GAMES ? &U.ktitles[game - MAX_GAMES] : NULL; }
+static const Game *row_game(int game) { return game >= MAX_GAMES ? &U.kgames[game - MAX_GAMES] : &U.lib.games[game]; }
+static const char *row_blocker(int game) {
+    return game >= MAX_GAMES ? lib_kaihen_blocker(&U.lib, row_kaihen(game)) : lib_mods_blocker(&U.lib, game);
+}
+
 // ---- data refresh
 // One line on Nintendo's compatibility patches for a game.
 static void compat_text(const Game *g, char *out, size_t n, Color *c) {
@@ -223,7 +319,7 @@ static void compat_text(const Game *g, char *out, size_t n, Color *c) {
     switch (ci->state) {
     case COMPAT_ST_APPLIED:
         snprintf(out, n, "%d applied (system %s)", ci->changes, ci->version);
-        *c = C_ACCENT;
+        *c = C_GOOD;
         break;
     case COMPAT_ST_NONE: snprintf(out, n, "None needed"); *c = C_TEXT; break;
     case COMPAT_ST_PENDING:
@@ -249,21 +345,25 @@ static void reload(void) {
     char keep[24] = {0};
     if (U.lib.count) snprintf(keep, sizeof(keep), "%s", U.lib.games[U.sel[TAB_LIBRARY]].id);
     lib_load(&U.lib);
+    U.mods_loaded = false;
     int i = keep[0] ? find_game(keep) : -1;
     U.sel[TAB_LIBRARY] = i >= 0 ? i : (lib_active(&U.lib) >= 0 ? lib_active(&U.lib) : 0);
     U.nsp_count = nsp_scan(U.nsps, MAX_NSPS);
-    static const char *KEYS[] = {"/switch/prod.keys", SS_ROOT "/prod.keys"};
+    char own_keys[SS_PATH_MAX + 12];
+    snprintf(own_keys, sizeof(own_keys), "%s/prod.keys", SS_ROOT);
+    const char *KEYS[] = {"/switch/prod.keys", own_keys};
     U.keys_path[0] = 0;
     for (size_t k = 0; k < sizeof(KEYS) / sizeof(*KEYS); k++) {
         bool d;
         if (vfs_stat(VFS_SD, KEYS[k], &d, NULL) == 0 && !d) { snprintf(U.keys_path, sizeof(U.keys_path), "%s", KEYS[k]); break; }
     }
+    U.title_keys = title_keys_path();
 }
 
 static void load_log(void) {
     free(U.log);
     U.log = NULL;
-    VfsFile *f = vfs_open(VFS_SD, SS_ROOT "/log.txt", false);
+    VfsFile *f = vfs_open(VFS_SD, LOG_PATH, false);
     int64_t size = f ? vfs_size(f) : -1;
     if (f && size > 0) {
         int64_t want = size > 24576 ? 24576 : size;
@@ -328,29 +428,26 @@ static void host_line(int i, char *out, size_t n) {
     const char *game = "Itself";
     for (int k = 0; k < L->count; k++)
         if (!L->games[k].builtin && L->games[k].host == i) game = L->games[k].name;
-    char served[80];
-    snprintf(served, sizeof(served), "  \xe2\x80\xa2  restart and %s first", lib_boot_step(L, false));
     snprintf(out, n, "%s%s%s", game,
-             !lib_host_served(L, h) ? served
-             : !h->npdm ? "  \xe2\x80\xa2  start it once first" : "",
+             !h->klfs ? (L->hs.klfs_on ? "  \xe2\x80\xa2  needs a newer kaiHEN" : "  \xe2\x80\xa2  needs kaiHEN's LayeredFS") : "",
              L->play_user_set && !h->user_save ? "  \xe2\x80\xa2  no save for the play user yet" : "");
 }
 
 static void draw_dialog(void) {
     if (U.dlg == DLG_NONE) return;
-    gfx_fill((Rect){0, 0, SCREEN_W, SCREEN_H}, RGBA(4, 6, 12, 170));
+    gfx_fill((Rect){0, 0, SCREEN_W, SCREEN_H}, RGBA(0, 0, 0, 165));
     int w = 760, pad = 36;
     int body_h = U.dlg == DLG_PROGRESS ? 96 : U.dlg == DLG_CHOOSE ? 58 * U.plan.count + 40
                : U.dlg == DLG_USERS ? user_pitch() * U.user_count + 40 + 66
                : U.dlg == DLG_HOSTS ? 58 * (U.host_row_count < HOST_ROWS ? U.host_row_count : HOST_ROWS) + 40
                : text_h(FONT_BODY, w - pad * 2, U.dlg_body);
     if (body_h > 400 && U.dlg != DLG_USERS) body_h = 400;
-    int h = pad + 44 + body_h + (U.dlg == DLG_PROGRESS ? 24 : 86);
+    int h = pad + 44 + body_h + (U.dlg == DLG_PROGRESS ? 24 : 100);
     Rect r = {(SCREEN_W - w) / 2, (SCREEN_H - h) / 2, w, h};
-    gfx_round((Rect){r.x - 1, r.y - 1, r.w + 2, r.h + 2}, 24, C_LINE);
-    gfx_round(r, 24, HEX(0x1e2538));
-    gfx_round((Rect){r.x + pad, r.y + pad - 4, 40, 6}, 3, U.dlg_color);
-    gfx_text_ellipsis(FONT_TITLE, r.x + pad, r.y + pad + 8, w - pad * 2, C_TEXT, U.dlg_title);
+    gfx_round((Rect){r.x - 1, r.y - 1, r.w + 2, r.h + 2}, 20, RGBA(255, 255, 255, 28));
+    gfx_round(r, 20, C_DLG);
+    Color tc = U.dlg_color == C_WARN || U.dlg_color == C_BAD ? U.dlg_color : C_TEXT;
+    gfx_text_ellipsis(FONT_TITLE, r.x + pad, r.y + pad + 2, w - pad * 2, tc, U.dlg_title);
     int y = r.y + pad + 52;
     if (U.dlg == DLG_PROGRESS) {
         Rect bar = {r.x + pad, y + 8, w - pad * 2, 14};
@@ -367,13 +464,13 @@ static void draw_dialog(void) {
         return;
     }
     int by = r.y + h - pad - 30, bx = r.x + w - pad;
+    gfx_fill((Rect){r.x + pad, by - 16, w - pad * 2, 1}, C_LINE);
     if (U.dlg == DLG_CHOOSE) {
         gfx_text(FONT_SMALL, r.x + pad, y, C_DIM, "This dump holds several games. Pick one.");
         for (int i = 0; i < U.plan.count; i++) {
             const ConvertProgram *p = &U.plan.programs[i];
             Rect row = {r.x + pad, y + 32 + 58 * i, w - pad * 2, 52};
-            gfx_round(row, 12, i == U.choose_sel ? C_SEL : C_PANEL2);
-            if (i == U.choose_sel) gfx_round_outline(row, 12, 2, C_ACCENT);
+            card_row(row, i == U.choose_sel, false);
             gfx_text_ellipsis(FONT_BODY_BOLD, row.x + 16, row.y + 4, row.w - 32, C_TEXT, p->name);
             char sub[200];
             snprintf(sub, sizeof(sub), "%016llX%s%s", (unsigned long long)p->program_id,
@@ -392,15 +489,13 @@ static void draw_dialog(void) {
         for (int k = 0; k < HOST_ROWS && U.host_top + k < U.host_row_count; k++) {
             int i = U.host_top + k;
             Rect row = {r.x + pad, y + 32 + 58 * k, w - pad * 2, 52};
-            gfx_round(row, 12, i == U.host_sel ? C_SEL : C_PANEL2);
-            if (i == U.host_sel) gfx_round_outline(row, 12, 2, C_ACCENT);
+            card_row(row, i == U.host_sel, false);
             char sub[200], hex[17];
             if (U.host_rows[i].app) {
                 const AppEntry *a = &U.apps[U.host_rows[i].i];
                 hosts_hex(a->id, hex);
                 gfx_text_ellipsis(FONT_BODY_BOLD, row.x + 16, row.y + 4, row.w - 32, C_TEXT, a->name[0] ? a->name : hex);
-                gfx_text_ellipsis(FONT_SMALL, row.x + 16, row.y + 28, row.w - 32, C_FAINT,
-                                  L->hs.spare_count ? "Not set up yet" : "Not set up yet  \xe2\x80\xa2  no free slot");
+                gfx_text_ellipsis(FONT_SMALL, row.x + 16, row.y + 28, row.w - 32, C_FAINT, "Not set up yet");
                 continue;
             }
             int hi = U.host_rows[i].i;
@@ -410,7 +505,7 @@ static void draw_dialog(void) {
             gfx_text_ellipsis(FONT_SMALL, row.x + 16, row.y + 28, row.w - 32, C_DIM, sub);
             if (hi == L->host && L->host_chosen) {
                 int tw = gfx_text_width(FONT_SMALL, "Shown") + 22;
-                pill(row.x + row.w - tw - 12, row.y + 12, "Shown", RGBA(0x3f, 0xb9, 0x7a, 40), C_ACCENT);
+                pill(row.x + row.w - tw - 12, row.y + 12, "Shown", tint(C_ACCENT, 40), C_ACCENT);
             }
         }
         bx -= hint_w("B", "Close");
@@ -424,29 +519,26 @@ static void draw_dialog(void) {
         for (int i = 0; i < U.user_count; i++) {
             const UserRow *u = &U.users[i];
             Rect row = {r.x + pad, y + 32 + user_pitch() * i, w - pad * 2, user_pitch() - 6};
-            bool off = u->exploit || u->loader || u->kept_out || u->not_guard;
-            gfx_round(row, 12, i == U.user_sel ? C_SEL : C_PANEL2);
-            if (i == U.user_sel) gfx_round_outline(row, 12, 2, off ? C_FAINT : C_ACCENT);
+            bool off = u->exploit || u->kept_out;
+            card_row(row, i == U.user_sel, off);
             gfx_text_ellipsis(FONT_BODY_BOLD, row.x + 16, row.y + 4, row.w - 200, off ? C_FAINT : C_TEXT, u->name);
             char sub[200];
             snprintf(sub, sizeof(sub), "%.8s\xe2\x80\xa6%s%s%s", u->hex, u->hex + 24,
-                     u->exploit ? "  \xe2\x80\xa2  has the exploit save" : u->loader ? "  \xe2\x80\xa2  protected by the loader" : "",
-                     u->no_save && !u->exploit && !u->loader ? "  \xe2\x80\xa2  no save yet" : "");
+                     u->exploit ? "  \xe2\x80\xa2  has the exploit save" : "",
+                     u->no_save && !u->exploit ? "  \xe2\x80\xa2  no save yet" : "");
             gfx_text_ellipsis(FONT_SMALL, row.x + 16, row.y + row.h - 24, row.w - 32, C_DIM, sub);
-            const char *tag = u->play ? "Play user" : u->exploit || u->loader ? "Never" : u->kept_out ? "Kept out" : NULL;
+            const char *tag = u->play ? "Play user" : u->exploit ? "Never" : u->kept_out ? "Kept out" : NULL;
             if (tag) {
                 Color tc = u->play ? C_ACCENT : C_FAINT;
                 int tw = gfx_text_width(FONT_SMALL, tag) + 22;
-                pill(row.x + row.w - tw - 12, row.y + (row.h - 28) / 2, tag, RGBA(tc & 0xff, (tc >> 8) & 0xff, (tc >> 16) & 0xff, 40), tc);
+                pill(row.x + row.w - tw - 12, row.y + (row.h - 28) / 2, tag, tint(tc, 40), tc);
+
             }
         }
         const char *why = U.user_count ? users_change_blocker(&U.lib, &U.users[U.user_sel]) : NULL;
         int wy = y + 32 + user_pitch() * U.user_count + 6;
         if (why && !U.users[U.user_sel].play)
             gfx_text_wrap(FONT_SMALL, r.x + pad, wy, w - pad * 2, 3, C_WARN, why);
-        else if (U.user_count && U.users[U.user_sel].play && users_guard_differs(U.users[U.user_sel].hex))
-            gfx_text_wrap(FONT_SMALL, r.x + pad, wy, w - pad * 2, 3, C_WARN,
-                          "The loader isn't set up for this user yet. Press A to set it up.");
         else if (users_exploit_unknown())
             gfx_text_wrap(FONT_SMALL, r.x + pad, wy, w - pad * 2, 3, C_WARN,
                           "Don't pick the user whose Seedsow save has the exploit: SeedSwap writes to the play user's save.");
@@ -455,7 +547,7 @@ static void draw_dialog(void) {
         bx -= hint_w("B", "Close");
         hint(bx, by, "B", "Close");
         const UserRow *cur = U.user_count ? &U.users[U.user_sel] : NULL;
-        if (cur && !cur->exploit && !cur->loader && !cur->play) {
+        if (cur && !cur->exploit && !cur->play) {
             const char *yl = cur->kept_out ? "Let in" : "Keep out";
             bx -= 28 + hint_w("Y", yl);
             hint(bx, by, "Y", yl);
@@ -472,8 +564,12 @@ static void draw_dialog(void) {
                        : U.act == ACT_DLC_REMOVE ? "Remove" : U.act == ACT_COMPAT_REVERT ? "Remove"
                        : U.act == ACT_CONVERT ? (U.plan.programs[U.plan_prog].library >= 0 ? "Update" : "Convert")
                        : U.act == ACT_HOME_ADD ? (U.home_ours ? "Add again" : "Add")
-                       : U.act == ACT_DELETE_DUMPS ? "Delete" : U.act == ACT_SET_USER ? "Choose"
-                       : U.act == ACT_ADD_HOST ? "Set up" : U.act == ACT_MOVE ? "Move" : "Back up";
+                       : U.act == ACT_DELETE_DUMPS || U.act == ACT_DELETE_GAME ? "Delete"
+                       : U.act == ACT_SET_USER ? "Choose"
+                       : U.act == ACT_ADD_HOST ? "Set up" : U.act == ACT_MOVE ? "Move"
+                       : U.act == ACT_MODS_APPLY ? (mods_on(&U.mod_sets[U.act_arg])
+                                                        ? (row_kaihen(U.act_arg) ? "Copy" : "Build in") : "Take off")
+                       : "Back up";
         const char *no = U.act == ACT_DELETE_DUMPS ? "Keep" : "Cancel";
         bx -= hint_w("B", no);
         hint(bx, by, "B", no);
@@ -489,6 +585,10 @@ static void draw_dialog(void) {
             bx -= 28 + hint_w("X", "Remove");
             hint(bx, by, "X", "Remove");
         }
+        if (U.act == ACT_DELETE_GAME && U.del_saves_offer) {
+            bx -= 28 + hint_w("X", "Delete with saves");
+            hint(bx, by, "X", "Delete with saves");
+        }
     } else {
         bx -= hint_w("A", "OK");
         hint(bx, by, "A", "OK");
@@ -497,11 +597,17 @@ static void draw_dialog(void) {
 
 static void redraw(void);
 static const char *when_text(void);
+static const char *when_text_for(bool hosted);
 static bool progress_cb(float frac, const char *text);
 
 #ifndef ADD_TO_HOME
 #define ADD_TO_HOME 1
 #endif
+
+static void home_stub_drop(void) {
+    if (U.home_stub[0]) vfs_delete(VFS_SD, U.home_stub);
+    U.home_stub[0] = 0;
+}
 
 // Progress of a job B can stop (the HOME install).
 static bool home_progress(float frac, const char *text) {
@@ -513,7 +619,8 @@ static bool progress_cb(float frac, const char *text) {
     uint64_t now = plat_ms();
     U.prog = frac;
     snprintf(U.prog_text, sizeof(U.prog_text), "%s", text ? text : "");
-    if (now - U.prog_last < 60 && frac < 1.f && U.prog_last) return true;
+    // a redraw is the whole screen in software, on the thread that reads the game data: about 7 a second
+    if (now - U.prog_last < 150 && frac < 1.f && U.prog_last) return true;
     U.prog_last = now;
     redraw();
     return true;
@@ -527,6 +634,129 @@ static void begin_progress(const char *title) {
     snprintf(U.dlg_title, sizeof(U.dlg_title), "%s", title);
     snprintf(U.prog_text, sizeof(U.prog_text), "Starting…");
     redraw();
+}
+
+// ---- Add to HOME from a .nup: the game goes into the library, onto HOME, and into its own host, in one go
+
+static int game_by_title(uint64_t id) {
+    for (int i = 0; i < U.lib.count; i++)
+        if (!U.lib.games[i].builtin && U.lib.games[i].title_id == id) return i;
+    return -1;
+}
+
+static bool game_has_files(const Game *g) { return g->parked || g->active || g->host >= 0; }
+
+// Why the game couldn't be switched into its own host afterwards (NULL: nothing known against it).
+static const char *home_nup_blocker(uint64_t app) {
+    static char why[200];
+    const Library *L = &U.lib;
+    int gi = game_by_title(app);
+    if (L->journal_pending) return "The last switch didn't finish. Check the Log tab first.";
+    if (gi >= 0 && L->games[gi].host >= 0 && L->hs.list[L->games[gi].host].id != app) {
+        snprintf(why, sizeof(why), "It's in %s now. Choose that host (-) and switch it to another game first.",
+                 L->hs.list[L->games[gi].host].name);
+        return why;
+    }
+    return NULL;
+}
+
+static float g_step_from, g_step_to;
+static bool step_progress(float frac, const char *text) {
+    return home_progress(frac < 0 ? -1.0f : g_step_from + (g_step_to - g_step_from) * frac, text);
+}
+
+static void home_add_nup(void) {
+    Library *L = &U.lib;
+    char err[400] = "", title[200], name[128];
+    uint64_t app = U.home.app_id;
+    snprintf(name, sizeof(name), "%s", U.home.name);
+    snprintf(title, sizeof(title), "Adding %s to HOME", name);
+    begin_progress(title);
+    plat_keep_awake(true);
+    int gi = game_by_title(app);
+    bool convert = gi < 0 || !game_has_files(&L->games[gi]), ok;
+    const char *why = home_nup_blocker(app);
+    if (why) {
+        message(C_BAD, "Not added", "%s\n\nNothing was changed.", why);
+        goto out;
+    }
+    if (convert) {   // 1. into the library, as A does
+        ConvertResult cres;
+        g_step_from = 0;
+        g_step_to = 0.9f;
+        why = convert_plan(L, U.home_nup, NULL, U.keys_path, &U.plan, err, sizeof(err)) ? convert_blocker(L, &U.plan, 0, false) : err;
+        ok = !why && convert_run(L, &U.plan, 0, false, U.keys_path, step_progress, &cres, err, sizeof(err));
+        reload();
+        if (!ok) {
+            message(C_BAD, "Not added", "The game couldn't be added to the library: %s\n\nNothing was put on HOME.", why ? why : err);
+            goto out;
+        }
+    }
+    // 2. onto HOME
+    HomeInstall res;
+    g_step_from = convert ? 0.9f : 0;
+    g_step_to = 0.97f;
+    if (!home_install(U.home_base, NULL, U.keys_path, step_progress, &res, err, sizeof(err))) {
+        message(C_BAD, "Not added", "It couldn't be put on HOME: %s%s", err, convert ? "\n\nThe game is in the library." : "");
+        goto out;
+    }
+    // 3. the installed game as a host, 4. its library copy switched in
+    progress_cb(0.98f, "Switching the game in");
+    int hi = hosts_find(&L->hs, app);
+    if (hi >= 0) lib_set_host(L, hi);
+    else if (!lib_host_add(L, app, name, err, sizeof(err))) {
+        reload();
+        message(C_WARN, "On HOME, not ready", "%s is on HOME, but couldn't be made a host: %s\n\nMake it a host (-) and "
+                "switch the game in.", name, err);
+        goto out;
+    }
+    gi = game_by_title(app);
+    if (gi < 0) snprintf(err, sizeof(err), "The game isn't in the library.");
+    ok = gi >= 0 && (L->games[gi].active || lib_switch(L, gi, progress_cb, err, sizeof(err)));
+    reload();
+    if (ok) message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. It starts only while kaiHEN is running.", name);
+    else message(C_WARN, "On HOME, not ready", "%s is on HOME, but its files couldn't be switched in: %s\n\nChoose it in "
+                 "Hosts (-) and switch the game in.", name, err);
+out:
+    plat_keep_awake(false);
+    home_stub_drop();
+    U.home_nup[0] = 0;
+}
+
+// Off HOME again: its host back to itself (the files go back to the library), the install removed, the host
+// taken off the list. The library copy stays.
+static void home_remove_nup(void) {
+    Library *L = &U.lib;
+    char err[400] = "", name[128];
+    uint64_t app = U.home.app_id, shown = L->host_chosen ? lib_host(L)->id : 0;
+    snprintf(name, sizeof(name), "%s", U.home.name);
+    U.home_nup[0] = 0;
+    begin_progress("Removing from HOME");
+    progress_cb(-1, name);
+    int hi = hosts_find(&L->hs, app);
+    if (hi >= 0) {
+        lib_set_host(L, hi);
+        int bi = -1;
+        for (int i = 0; i < L->count; i++)
+            if (L->games[i].builtin) bi = i;
+        if (bi >= 0 && !L->games[bi].active && !lib_switch(L, bi, progress_cb, err, sizeof(err))) {
+            reload();
+            message(C_BAD, "Not removed", "The game's files couldn't be moved back to the library: %s\n\nIt is still on "
+                    "HOME.", err);
+            return;
+        }
+    }
+    if (!home_remove(app, err, sizeof(err))) {
+        reload();
+        message(C_BAD, "Not removed", "%s", err);
+        return;
+    }
+    if (!lib_host_remove(L, app, err, sizeof(err))) app_log("ERROR %s", err);
+    int back = shown && shown != app ? hosts_find(&L->hs, shown) : -1;
+    if (back >= 0) lib_set_host(L, back);
+    reload();
+    message(C_ACCENT, "Removed from HOME", "%s is no longer on the HOME menu. Its save there is kept, and the game stays "
+            "in the library.", name);
 }
 
 static void run_action(void) {
@@ -555,7 +785,7 @@ static void run_action(void) {
         begin_progress("Backing up the save");
         bool ok = saves_backup_now(L, "by hand", progress_cb, err, sizeof(err));
         reload();
-        if (ok) message(C_ACCENT, "Backed up", "Saved to SD:/seedswap/backups.");
+        if (ok) message(C_ACCENT, "Backed up", "Saved to SD:%s.", BACKUPS_DIR);
         else message(C_BAD, "Backup failed", "%s", err);
         break;
     }
@@ -680,6 +910,22 @@ static void run_action(void) {
                  U.del_n == 1 ? "it" : "them", U.del_n == 1 ? "that file" : "these files");
         return;
     }
+    case ACT_DELETE_GAME: {
+        char name[128];
+        snprintf(name, sizeof(name), "%s", L->games[U.act_arg].name);
+        bool saves = U.del_saves;
+        U.del_saves = false;
+        int at = U.act_arg;
+        begin_progress("Deleting");
+        bool ok = lib_delete(L, at, saves, err, sizeof(err));
+        reload();
+        if (ok) U.sel[TAB_LIBRARY] = at < L->count ? at : L->count ? L->count - 1 : 0;
+        if (!ok) message(C_BAD, "Not deleted", "%s", err);
+        else if (err[0]) message(C_WARN, "Deleted", "%s is deleted. %s", name, err);
+        else if (saves) message(C_ACCENT, "Deleted", "%s and its saves are deleted.", name);
+        else message(C_ACCENT, "Deleted", "%s is deleted.", name);
+        break;
+    }
     case ACT_DLC_REMOVE: {
         char name[128];
         snprintf(name, sizeof(name), "%s", L->games[U.act_arg].name);
@@ -690,6 +936,10 @@ static void run_action(void) {
         break;
     }
     case ACT_HOME_ADD: {
+        if (U.home_nup[0]) {
+            home_add_nup();
+            break;
+        }
         char title[200];
         snprintf(title, sizeof(title), "Adding %s to HOME", U.home.name);
         begin_progress(title);
@@ -699,15 +949,85 @@ static void run_action(void) {
                                sizeof(err));
         plat_keep_awake(false);
         if (!ok) message(C_BAD, "Not added", "%s", err);
-        else message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. It starts only while the loader is in.\n\n"
+        else message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. It starts only while kaiHEN is running.\n\n"
                      "It has its own save there, separate from SeedSwap's.", res.name);
         break;
     }
     case ACT_HOME_REMOVE: {
+        home_stub_drop();
+        if (U.home_nup[0]) {
+            home_remove_nup();
+            break;
+        }
         begin_progress("Removing from HOME");
         progress_cb(-1, U.home.name);
         if (!home_remove(U.home.app_id, err, sizeof(err))) message(C_BAD, "Not removed", "%s", err);
         else message(C_ACCENT, "Removed from HOME", "%s is no longer on the HOME menu. Its save there is kept.", U.home.name);
+        break;
+    }
+    case ACT_MODS_APPLY: if (row_kaihen(U.act_arg)) {
+        const KaihenTitle kt = *row_kaihen(U.act_arg);
+        static ModSet set;
+        set = U.mod_sets[U.act_arg];
+        int on = mods_on(&set);
+        begin_progress(on ? "Copying mods" : "Taking the mods out");
+        ModResult res;
+        plat_keep_awake(true);
+        bool ok = on ? mods_kaihen_apply(kt.dir, kt.rec, kt.id, &set, home_progress, &res, err, sizeof(err))
+                     : mods_kaihen_remove(kt.rec, kt.id, err, sizeof(err));
+        plat_keep_awake(false);
+        reload();
+        if (!ok) message(C_BAD, on ? "Mods not copied" : "Mods not taken out", "%s\n\nNone of SeedSwap's copies are in "
+                         "kaiHEN's folder now.", err);
+        else if (!on) message(C_ACCENT, "Mods taken out", "%s runs without them from its next start.", kt.name);
+        else {
+            char size[32];
+            fmt_bytes(res.bytes, size, sizeof(size));
+            message(res.note[0] ? C_WARN : C_ACCENT, "Mods copied", "%d mod%s for %s: %d file%s (%s), %d code file%s, "
+                    "%d patch%s. They load when the game starts.%s%s", on, on == 1 ? "" : "s", kt.name, res.added,
+                    res.added == 1 ? "" : "s", size, res.modules, res.modules == 1 ? "" : "s", res.patches,
+                    res.patches == 1 ? "" : "es", res.note[0] ? "\n\n" : "", res.note);
+        }
+        break;
+    } else {
+        int gi = U.act_arg;
+        static ModSet set;
+        set = U.mod_sets[gi];
+        char name[128], gid[24];
+        snprintf(name, sizeof(name), "%s", L->games[gi].name);
+        snprintf(gid, sizeof(gid), "%s", L->games[gi].id);
+        int on = mods_on(&set);
+        bool active = L->games[gi].active;
+        begin_progress(on ? "Building in mods" : "Taking the mods off");
+        ModResult res;
+        plat_keep_awake(true);
+        bool ok = lib_mods_apply(L, gi, &set, home_progress, &res, err, sizeof(err));
+        plat_keep_awake(false);
+        reload();
+        if (!ok) {
+            int now = find_game(gid);
+            static ModSet after;
+            bool none = now < 0 || lib_mods_scan(L, now, &after) < 0 || !after.applied;
+            message(C_BAD, on ? "Mods not built in" : "Mods not taken off", "%s\n\n%s", err,
+                    none ? "No mods are built in now." : "The game's files are as they were.");
+            break;
+        }
+        if (!on) {
+            message(C_ACCENT, "Mods taken off", "%s is back to its own files.", name);
+            break;
+        }
+        char size[32], body[900];
+        fmt_bytes(res.bytes, size, sizeof(size));
+        snprintf(body, sizeof(body), "%d mod%s in %s.", on, on == 1 ? "" : "s", name);
+        if (res.replaced || res.added)
+            snprintf(body + strlen(body), sizeof(body) - strlen(body), " Game files: %d replaced, %d added (%s).",
+                     res.replaced, res.added, size);
+        if (res.modules)
+            snprintf(body + strlen(body), sizeof(body) - strlen(body), " Code: %d module%s changed.", res.modules,
+                     res.modules == 1 ? "" : "s");
+        snprintf(body + strlen(body), sizeof(body) - strlen(body), "%s%s\n\n%s", res.note[0] ? "\n\n" : "", res.note,
+                 active ? when_text() : "It's there next time you switch to the game.");
+        message(res.note[0] ? C_WARN : C_ACCENT, "Mods built in", "%s", body);
         break;
     }
     case ACT_CONVERT: {
@@ -783,8 +1103,8 @@ static void run_action(void) {
         bool ok = lib_host_add(L, app.id, app.name, err, sizeof(err));
         reload();
         if (ok)
-            message(C_ACCENT, "Almost ready", "Restart and %s. Then start %s once from the HOME menu "
-                    "and open SeedSwap again.", lib_boot_step(L, false), name);
+            message(C_ACCENT, "Host added", "%s is a host now. If the play user has no save in it yet, start it once "
+                    "first.", name);
         else message(C_BAD, "Not set up", "%s", err);
         break;
     }
@@ -805,13 +1125,8 @@ static void run_action(void) {
         UserRow row = U.users[U.act_arg];
         bool ok = users_set_play(L, &row, err, sizeof(err));
         reload();
-        const char *running = U.lib.loader != LOADER_OFF && U.lib.loader_guard ? U.lib.loader_guard_user : "";
-        bool restart = users_guard_follows() && running[0] && strcmp(running, row.hex);
-        char again[96];
-        snprintf(again, sizeof(again), "\n\nRestart and %s before switching games.", lib_boot_step(&U.lib, false));
         if (ok)
-            message(C_ACCENT, "Play user set", "Games now run on %s.%s%s", row.name,
-                    restart ? again : "",
+            message(C_ACCENT, "Play user set", "Games now run on %s.%s", row.name,
                     U.lib.play_user_has_save ? "" : "\n\nStart the host game on this user once before switching games. "
                                                      "Don't have it? Pick another host in Library (-).");
         else message(C_BAD, "Not changed", "%s", err);
@@ -851,21 +1166,8 @@ static void users_choose(void) {
     U.dlg = DLG_CONFIRM;
     U.dlg_color = C_ACCENT;
     snprintf(U.dlg_title, sizeof(U.dlg_title), "Play on %s?", u->name);
-    const char *guard = U.lib.loader != LOADER_OFF && U.lib.loader_guard ? U.lib.loader_guard_user : U.lib.image_guard_user;
-    char note[400] = "";
-    if (users_guard_follows() && guard[0] && strcmp(guard, u->hex))
-        snprintf(note, sizeof(note), "\n\nThe loader will be set up for %s. Restart and %s before "
-                 "switching games.", u->name, lib_boot_step(&U.lib, false));
-    else if (guard[0] && !u->guard)
-        snprintf(note, sizeof(note), "\n\nThe loader is set up for another user (%.8s\xe2\x80\xa6), so switching won't "
-                 "work until it's set up for %s.", guard, u->name);
-    if (u->play) snprintf(U.dlg_title, sizeof(U.dlg_title), "Set up the loader for %s?", u->name);
-    if (u->play)
-        snprintf(U.dlg_body, sizeof(U.dlg_body), "The loader will be set up for %s again. Restart and %s "
-                 "before switching games.", u->name, lib_boot_step(&U.lib, false));
-    else
-        snprintf(U.dlg_body, sizeof(U.dlg_body), "Games will run on %s, each with its own save. Its save is backed up "
-                 "before every switch.%s", u->name, note);
+    snprintf(U.dlg_body, sizeof(U.dlg_body), "Games will run on %s, each with its own save. Its save is backed up "
+             "before every switch.", u->name);
 }
 
 static void users_keep_out(void) {
@@ -880,65 +1182,105 @@ static void users_keep_out(void) {
     open_users_at(keep);
 }
 
-// ---- header and footer
+// ---- header, pages and footer
+// The title on the left, the play user on the right, as the Switch 2's menus do, over a light rule.
 static void draw_header(void) {
-    // logo: a seed
-    gfx_circle(54, 46, 16, C_ACCENT);
-    gfx_circle(49, 41, 6, RGBA(255, 255, 255, 90));
-    int x = 82;
-    x += gfx_text(FONT_TITLE, x, 28, C_TEXT, "SeedSwap");
-    gfx_text(FONT_SMALL, x + 10, 36, C_FAINT, "v" SEEDSWAP_VERSION);
-
-    // tabs
-    int tw = 0;
-    for (int i = 0; i < TAB_COUNT; i++) tw += gfx_text_width(FONT_BODY_BOLD, TAB_NAMES[i]) + 44;
-    int tx = 640 - tw / 2;
-    button_glyph(tx - 46, 32, "L", C_FAINT);
-    for (int i = 0; i < TAB_COUNT; i++) {
-        int w = gfx_text_width(FONT_BODY_BOLD, TAB_NAMES[i]) + 44;
-        Rect r = {tx, 24, w, 44};
-        if (i == U.tab) {
-            gfx_round(r, 22, C_SEL);
-            gfx_round((Rect){r.x + w / 2 - 14, r.y + r.h - 5, 28, 4}, 2, C_ACCENT);
-        }
-        text_center(FONT_BODY_BOLD, r, i == U.tab ? C_TEXT : C_FAINT, TAB_NAMES[i]);
-        tx += w;
-    }
-    button_glyph(tx + 18, 32, "R", C_FAINT);
-
-    // play user + SD
     Library *L = &U.lib;
-    char free_s[32], line[64];
-    fmt_bytes(L->sd_free, free_s, sizeof(free_s));
-    snprintf(line, sizeof(line), "SD: %s free", free_s);
+    int ty = (HEAD_Y - gfx_line_height(FONT_HEAD)) / 2 + 2, cy = HEAD_Y / 2 + 1;
+    gfx_circle(66, cy, 14, C_ACCENT);   // the seed
+    gfx_circle(61, cy - 5, 5, RGBA(255, 255, 255, 90));
+    int x = 92 + gfx_text(FONT_HEAD, 92, ty, C_TEXT, "SeedSwap");
+    gfx_text(FONT_SMALL, x + 12, ty + font_faces[FONT_HEAD].ascent - font_faces[FONT_SMALL].ascent, C_FAINT,
+             "v" SEEDSWAP_VERSION);
     const char *who = L->play_user_set ? L->play_user_name : "No play user";
-    int nw = gfx_text_width(FONT_BODY_BOLD, who), lw = gfx_text_width(FONT_SMALL, line);
-    int rw = nw > lw ? nw : lw, rx = SCREEN_W - 40 - rw;
-    gfx_text(FONT_BODY_BOLD, SCREEN_W - 40 - nw, 20, L->play_user_set ? C_TEXT : C_WARN, who);
-    gfx_text(FONT_SMALL, SCREEN_W - 40 - lw, 48, C_FAINT, line);
-    Rect av = {rx - 52, 24, 40, 40};
-    gfx_round(av, 20, L->play_user_has_save ? HEX(0x3d6f7a) : C_FAINT);
+    int nw = gfx_text_width(FONT_BODY, who), nx = EDGE_X + EDGE_W - 14 - nw;
+    gfx_text(FONT_BODY, nx, (HEAD_Y - gfx_line_height(FONT_BODY)) / 2 + 2, L->play_user_set ? C_TEXT : C_WARN, who);
+    static const Color tones[] = {HEX(0x3d6f7a), HEX(0x4d5b8a), HEX(0x7a4e6b), HEX(0x80643a), HEX(0x3f6b55), HEX(0x6a4f8c)};
+    Rect av = {nx - 54, (HEAD_Y - 42) / 2 + 2, 42, 42};
+    gfx_round(av, 21, !L->play_user_set || !L->play_user_has_save ? C_FAINT
+                      : tones[hash_str(L->play_user_hex) % (sizeof(tones) / sizeof(*tones))]);
     char ini[4];
     initials(L->play_user_set ? who : "?", ini);
     text_center(FONT_BODY_BOLD, av, C_TEXT, ini);
-    gfx_fill((Rect){32, 86, SCREEN_W - 64, 1}, C_LINE);
+    gfx_fill((Rect){EDGE_X, HEAD_Y, EDGE_W, 1}, C_RULE);
+}
+
+// The pages down the left, the open one on a tinted pill with a seed dot; under them the host and anything
+// that needs doing.
+static void draw_sidebar(const char *status, Color sc) {
+    const Library *L = &U.lib;
+    int y = LIST_Y + 8;
+    for (int i = 0; i < TAB_COUNT; i++, y += 64) {
+        bool on = i == U.tab;
+        if (on) {
+            gfx_round((Rect){SIDE_X, y + 4, SIDE_W, 48}, 24, tint(C_ACCENT, 26));
+            gfx_circle(SIDE_X + 20, y + 28, 4, C_ACCENT);
+        }
+        gfx_text(FONT_BODY, SIDE_X + 36, y + (56 - gfx_line_height(FONT_BODY)) / 2, on ? C_ACCENT : C_TEXT, TAB_NAMES[i]);
+    }
+    y += 6;
+    gfx_fill((Rect){SIDE_X, y, SIDE_W, 1}, C_LINE);
+    y += 18;
+    gfx_text(FONT_SMALL, SIDE_X + 20, y, C_DIM, "Host");
+    y += gfx_line_height(FONT_SMALL);
+    y += gfx_text_wrap(FONT_BODY, SIDE_X + 20, y, SIDE_W - 22, 2, L->host_chosen ? C_TEXT : C_WARN,
+
+                       L->host_chosen ? lib_host(L)->name : "None yet");
+    if (status) {
+        int w = SIDE_W - 8, h = notice_height(w, NULL, status), top = y + 18;
+        if (top + h > LIST_Y + LIST_H - 8) h = LIST_Y + LIST_H - 8 - top;
+        notice((Rect){SIDE_X + 8, top, w, h}, sc, NULL, status);
+    }
+}
+
+// the time, as the console has it ("18:40"); empty when it doesn't know
+static const char *clock_text(void) {
+    static char hm[8];
+    static uint64_t last;
+    static bool asked;
+    uint64_t now = plat_ms();
+    if (!asked || now - last >= 1000) {
+        char t[40];
+        asked = true;
+        last = now;
+        if (plat_now(t, sizeof(t), false) && strlen(t) >= 16) snprintf(hm, sizeof(hm), "%.5s", t + 11);
+        else hm[0] = 0;
+    }
+    return hm;
+}
+
+// an SD card, 18 x 22: the cut corner and the contacts in the background colour
+static void sd_icon(int x, int y) {
+    gfx_round((Rect){x, y, 18, 22}, 3, C_TEXT);
+    for (int k = 0; k < 6; k++) gfx_fill((Rect){x + 12 + k, y + k, 6 - k, 1}, C_BG);
+    for (int k = 0; k < 3; k++) gfx_fill((Rect){x + 3 + k * 3, y + 3, 2, 5}, C_BG);
 }
 
 typedef struct { const char *btn, *label; } Hint;
 
-static void draw_footer(const Hint *h, int n, const char *status, Color sc) {
-    gfx_fill((Rect){32, 664, SCREEN_W - 64, 1}, C_LINE);
-    if (status) {
-        gfx_circle(44, 692, 5, sc);
-        gfx_text_ellipsis(FONT_SMALL, 58, 680, 560, C_DIM, status);
-    }
-    int x = SCREEN_W - 40;
+// Free space and the time on the left, the buttons on the right, under a light rule.
+static void draw_footer(const Hint *h, int n) {
+    gfx_fill((Rect){EDGE_X, FOOT_Y, EDGE_W, 1}, C_RULE);
+    int cy = FOOT_Y + (SCREEN_H - FOOT_Y) / 2, ty = cy - gfx_line_height(FONT_BODY) / 2;
+    char free_s[32], line[48];
+    fmt_bytes(U.lib.sd_free, free_s, sizeof(free_s));
+    snprintf(line, sizeof(line), "%s free", free_s);
+    sd_icon(58, cy - 11);
+    int x = 86 + gfx_text(FONT_BODY, 86, ty, C_TEXT, line);
+    int hints = 0;
+    for (int i = 0; i < n; i++) hints += hint_w(h[i].btn, h[i].label) + (i ? 32 : 0);
+    const char *clock = clock_text();
+    // the clock only where the hints leave room for it
+    if (clock[0] && x + 30 + gfx_text_width(FONT_BODY, clock) + 32 <= EDGE_X + EDGE_W - 14 - hints)
+        gfx_text(FONT_BODY, x + 30, ty, C_TEXT, clock);
+    x = EDGE_X + EDGE_W - 14;
     for (int i = n - 1; i >= 0; i--) {
         x -= hint_w(h[i].btn, h[i].label);
-        hint(x, 678, h[i].btn, h[i].label);
-        x -= 26;
+        hint(x, cy - 15, h[i].btn, h[i].label);
+        x -= 32;
     }
 }
+
 
 static void loader_status(const char **text, Color *c) {
     const Library *L = &U.lib;
@@ -946,64 +1288,58 @@ static void loader_status(const char **text, Color *c) {
     *text = NULL;
     *c = C_DIM;
     if (L->journal_pending) { *text = "The last switch didn't finish. See the Log tab."; *c = C_BAD; }
-    else if (L->loader == LOADER_FIXED) { *text = "Reboot before switching games."; *c = C_WARN; }
-    else if (L->loader == LOADER_OFF && !L->live_sizes) { *text = "This loader can't switch games."; *c = C_WARN; }
+    else if (!L->hs.klfs_on && L->old_loader_gone) { *text = "Old loader removed. Restart the console."; *c = C_WARN; }
+    else if (!L->hs.klfs_on && L->old_loader) { *text = "Delete SD:/kaihen/s2_ml.lua and restart."; *c = C_WARN; }
+    else if (!L->hs.klfs_on) { *text = "kaiHEN's LayeredFS isn't on."; *c = C_WARN; }
 }
 
 // when the switched game starts, for the dialogs
-static const char *when_text(void) {
+static const char *when_text(void) { return when_text_for(true); }
+
+// hosted: a game in the host starts, not the host itself
+static const char *when_text_for(bool hosted) {
     static char buf[200];
     const Library *L = &U.lib;
     if (!L->play_user_set)
         snprintf(buf, sizeof(buf), "Choose who plays first: Saves tab, Y.");
-    else if (L->loader == LOADER_LIVE)
-        snprintf(buf, sizeof(buf), "Start %s on %s to play.", lib_host(L)->name, L->play_user_name);
+    else if (hosted && lib_host_unguarded(L))
+        snprintf(buf, sizeof(buf), "Start %s on %s to play. Never on the launcher's user: the game would use its "
+                 "save.", lib_host(L)->name, L->play_user_name);
     else
-        snprintf(buf, sizeof(buf), "%s, then start %s on %s to play.", lib_boot_step(L, true), lib_host(L)->name,
-                 L->play_user_name);
+        snprintf(buf, sizeof(buf), "Start %s on %s to play.", lib_host(L)->name, L->play_user_name);
     return buf;
 }
 
 // ---- Library
 static void draw_library(void) {
     Library *L = &U.lib;
-    const int rowh = 92, per = LIST_H / rowh;
+    const int rowh = 88, per = LIST_H / rowh;
     ensure_visible(TAB_LIBRARY, L->count, per);
     Rect area = {LEFT_X, LIST_Y, LEFT_W, per * rowh};
+    list_rows(area, rowh, U.scroll[TAB_LIBRARY], L->count, per, U.sel[TAB_LIBRARY]);
     for (int k = 0; k < per && U.scroll[TAB_LIBRARY] + k < L->count; k++) {
         int i = U.scroll[TAB_LIBRARY] + k;
         const Game *g = &L->games[i];
-        Rect r = {area.x, area.y + k * rowh, area.w, rowh - 8};
-        bool sel = i == U.sel[TAB_LIBRARY];
-        gfx_round(r, 16, sel ? C_SEL : C_PANEL);
-        if (sel) gfx_round_outline(r, 16, 2, C_ACCENT);
-        game_icon(g, (Rect){r.x + 8, r.y + 6, 72, 72}, false);
+        Rect r = {area.x, area.y + k * rowh, area.w, rowh};
+        game_icon(g, (Rect){r.x + 14, r.y + 12, 64, 64}, false);
         int bx = r.x + r.w - 16;
-        if (g->active) {
-            int w = gfx_text_width(FONT_SMALL, "ACTIVE") + 22;
-            bx -= w;
-            pill(bx, r.y + 14, "ACTIVE", C_ACCENT, C_ACCENT_DK);
-            bx -= 8;
-        } else if (!g->builtin && g->host >= 0) {   // in another host's folder
-            int w = gfx_text_width(FONT_SMALL, "OTHER HOST") + 22;
-            bx -= w;
-            pill(bx, r.y + 14, "OTHER HOST", C_PANEL2, C_DIM);
-            bx -= 8;
-        } else if (!g->builtin && !g->parked) {
-            int w = gfx_text_width(FONT_SMALL, "NO FILES") + 22;
-            bx -= w;
-            pill(bx, r.y + 14, "NO FILES", RGBA(239, 111, 108, 50), C_BAD);
+        const char *tag = g->active ? "Active" : !g->builtin && g->host >= 0 ? "Other host"   // in another host's folder
+                        : !g->builtin && !g->parked ? "No files" : NULL;
+        if (tag) {
+            bx -= gfx_text_width(FONT_SMALL, tag) + 22;
+            pill(bx, r.y + 14, tag, g->active ? C_ACCENT : g->host >= 0 ? C_PANEL2 : tint(C_BAD, 50),
+                 g->active ? C_ACCENT_DK : g->host >= 0 ? C_DIM : C_BAD);
             bx -= 8;
         }
-        gfx_text_ellipsis(FONT_BODY_BOLD, r.x + 96, r.y + 14, bx - (r.x + 96) - 8, C_TEXT, g->name);
+        gfx_text_ellipsis(FONT_BODY, r.x + 94, r.y + 14, bx - (r.x + 94) - 8, C_TEXT, g->name);
         char sub[200];
         const char *st;
         Color sc;
         status_style(g, &st, &sc);
         snprintf(sub, sizeof(sub), "%s%s%s", g->publisher[0] ? g->publisher : (g->builtin ? "" : "Unknown publisher"),
                  g->version[0] ? "  \xe2\x80\xa2  " : "", g->version);
-        gfx_circle(r.x + 102, r.y + 58, 5, sc);
-        gfx_text_ellipsis(FONT_SMALL, r.x + 114, r.y + 46, r.w - 130, C_DIM, sub[0] ? sub : st);
+        gfx_circle(r.x + 99, r.y + 60, 5, sc);
+        gfx_text_ellipsis(FONT_SMALL, r.x + 112, r.y + 48, r.w - 128, C_DIM, sub[0] ? sub : st);
     }
     scrollbar(area, U.scroll[TAB_LIBRARY], L->count, per);
 
@@ -1019,17 +1355,17 @@ static void draw_library(void) {
         return;
     }
     const Game *g = &L->games[U.sel[TAB_LIBRARY]];
-    game_icon(g, (Rect){d.x + 24, d.y + 24, 176, 176}, true);
-    int tx = d.x + 224, tw = d.w - 248;
-    int y = d.y + 26;
+    game_icon(g, (Rect){d.x + 20, d.y + 20, 128, 128}, true);
+    int tx = d.x + 168, tw = d.w - 188;
+    int y = d.y + 20;
     y += gfx_text_wrap(FONT_TITLE, tx, y, tw, 2, C_TEXT, g->name);
-    gfx_text_ellipsis(FONT_BODY, tx, y + 4, tw, C_DIM, g->publisher[0] ? g->publisher : "Publisher unknown");
-    y += gfx_line_height(FONT_BODY) + 16;
+    gfx_text_ellipsis(FONT_BODY, tx, y + 2, tw, C_DIM, g->publisher[0] ? g->publisher : "Publisher unknown");
+    y += gfx_line_height(FONT_BODY) + 12;
     const char *st;
     Color sc;
     status_style(g, &st, &sc);
     int px = tx;
-    px += pill(px, y, st, RGBA(sc & 0xff, (sc >> 8) & 0xff, (sc >> 16) & 0xff, 45), sc) + 8;
+    px += pill(px, y, st, tint(sc, 45), sc) + 8;
     const Host *gh = lib_game_host(L, g);
     if (g->active) pill(px, y, "Active", C_ACCENT, C_ACCENT_DK);
     else if (gh && !g->builtin) {
@@ -1040,21 +1376,21 @@ static void draw_library(void) {
 
     // facts
     char v[160], a[32], b[32];
-    int fy = d.y + 224, fx = d.x + 28, fw = d.w - 56;
+    int fy = y + 28 + 18 > d.y + 166 ? y + 28 + 18 : d.y + 166, fx = d.x + 20, fw = d.w - 40;
     if (g->builtin) snprintf(v, sizeof(v), "Installed on the console");
     else if (g->romfs_size >= 0) {
         fmt_bytes(g->romfs_size + (g->exefs_size > 0 ? g->exefs_size : 0), a, sizeof(a));
         snprintf(v, sizeof(v), "%s", a);
     } else snprintf(v, sizeof(v), "Files not on the SD card");
     info_row(fx, fy, fw, "Game files", v, g->builtin || gh || g->parked ? C_TEXT : C_BAD);
-    fy += 34;
+    fy += INFO_H;
     if (g->active || (gh && !g->builtin)) snprintf(v, sizeof(v), "In use by %s", L->play_user_name);
     else if (g->slot) {
         fmt_bytes(g->slot_stats.bytes, b, sizeof(b));
         snprintf(v, sizeof(v), "Kept (%s)", b);
     } else snprintf(v, sizeof(v), "None yet");
     info_row(fx, fy, fw, "Save", v, g->slot || g->active || gh ? C_TEXT : C_DIM);
-    fy += 34;
+    fy += INFO_H;
     if (g->title_id) {
         // "v4.0.1 (1507328)": the display version and, when it says more, the package's version number
         char num[40] = "";
@@ -1063,7 +1399,7 @@ static void draw_library(void) {
         snprintf(v, sizeof(v), "%016llX%s%s%s", (unsigned long long)g->title_id, g->version[0] ? "  \xe2\x80\xa2  " : "",
                  g->version, g->version[0] ? num : "");
         info_row(fx, fy, fw, "Title ID", v, C_TEXT);
-        fy += 34;
+        fy += INFO_H;
     }
     if (g->added[0]) {
         // an entry that an update replaced says so, and what it was before
@@ -1071,26 +1407,26 @@ static void draw_library(void) {
             snprintf(v, sizeof(v), "%s, was %s%s%s", g->added, g->prev_version, g->source[0] ? ", from " : "", g->source);
         else snprintf(v, sizeof(v), "%s%s%s", g->added, g->source[0] ? " from " : "", g->source);
         info_row(fx, fy, fw, g->prev_version[0] ? "Updated" : "Added", v, C_TEXT);
-        fy += 34;
+        fy += INFO_H;
     }
     if (!g->builtin && !g->unknown && (gh || g->parked)) {
         Color cc = C_DIM;
         compat_text(g, v, sizeof(v), &cc);
         info_row(fx, fy, fw, "Patches", v, cc);
-        fy += 34;
+        fy += INFO_H;
     }
     if (g->dlc[0]) {
         if (dlc_count(g) > 3) snprintf(v, sizeof(v), "%d add-ons built in", dlc_count(g));
         else snprintf(v, sizeof(v), "%s built in", g->dlc_names[0] ? g->dlc_names : g->dlc);
-        info_row(fx, fy, fw, "DLC", v, C_ACCENT);
-        fy += 34;
+        info_row(fx, fy, fw, "DLC", v, C_GOOD);
+        fy += INFO_H;
     }
     if (g->has_compat_words) {  // the words themselves are in game.ini and the log
         info_row(fx, fy, fw, "Settings", "Nintendo's for this game", C_TEXT);
-        fy += 34;
+        fy += INFO_H;
     }
     // action (sized first, so the notes above it get only the room that is left)
-    Rect act = {d.x + 24, d.y + d.h - 96, d.w - 48, 72};
+    Rect act = {d.x + 20, d.y + d.h - 80, d.w - 40, 60};
     const char *why = lib_switch_blocker(L, U.sel[TAB_LIBRARY]);
     const char *ntitle = NULL, *nbody = NULL;
     Color ncol = C_ACCENT;
@@ -1113,16 +1449,16 @@ static void draw_library(void) {
     if (nbody) {
         notice_bottom(act.x, act.y + act.h, act.w, ncol, ntitle, nbody);
     } else {
-        gfx_round(act, 18, C_ACCENT);
+        gfx_round(act, act.h / 2, C_ACCENT);
         snprintf(v, sizeof(v), "Switch to %s", g->name);
         int w = glyph_w("A") + 12 + gfx_text_width(FONT_BODY_BOLD, v);
         if (w > act.w - 40) w = act.w - 40;
         int x = act.x + (act.w - w) / 2;
-        button_glyph(x, act.y + 22, "A", C_ACCENT_DK);
-        gfx_text_ellipsis(FONT_BODY_BOLD, x + glyph_w("A") + 12, act.y + 22, w - glyph_w("A") - 12, C_ACCENT_DK, v);
-        // the glyph's letter is dark-on-dark; redraw it light
-        text_center(FONT_SMALL, (Rect){x, act.y + 21, glyph_w("A"), 28}, C_ACCENT, "A");
+        button_glyph(x, act.y + (act.h - 30) / 2, "A", C_ACCENT_DK, C_ACCENT);
+        gfx_text_ellipsis(FONT_BODY_BOLD, x + glyph_w("A") + 12, act.y + (act.h - gfx_line_height(FONT_BODY_BOLD)) / 2,
+                          w - glyph_w("A") - 12, C_ACCENT_DK, v);
     }
+
 }
 
 // X on a game: look at Nintendo's patches for it, apply them, or offer to take them off.
@@ -1159,11 +1495,38 @@ static void library_compat(void) {
     run_action();
 }
 
+static void library_delete(void) {
+    Library *L = &U.lib;
+    if (!L->count) return;
+    int i = U.sel[TAB_LIBRARY];
+    const Game *g = &L->games[i];
+    const char *why = lib_delete_blocker(L, i);
+    if (why) { message(C_WARN, "Can't delete it", "%s", why); return; }
+    int64_t gb, sb;
+    lib_delete_sizes(L, i, &gb, &sb);
+    char gs[32], ss[32];
+    fmt_bytes(gb, gs, sizeof(gs));
+    U.dlg = DLG_CONFIRM;
+    U.act = ACT_DELETE_GAME;
+    U.act_arg = i;
+    U.del_saves_offer = sb >= 0;
+    U.del_saves = false;
+    U.dlg_color = C_WARN;
+    snprintf(U.dlg_title, sizeof(U.dlg_title), "Delete %s?", g->name);
+    if (sb >= 0) {
+        fmt_bytes(sb, ss, sizeof(ss));
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "Its files (%s) are deleted from the SD card. A keeps its saves (%s), "
+                 "X deletes them too.", gs, ss);
+    } else {
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "Its files (%s) are deleted from the SD card.", gs);
+    }
+}
+
 static void open_hosts(void) {
     Library *L = &U.lib;
     U.host_row_count = 0;
     for (int i = 0; i < L->hs.count; i++) U.host_rows[U.host_row_count++] = (HostRow){false, i};
-    U.app_count = L->hs.ini ? lib_host_candidates(L, U.apps, 64) : 0;   // an image without host slots: Seedsow only
+    U.app_count = lib_host_candidates(L, U.apps, 64);
     for (int i = 0; i < U.app_count; i++) U.host_rows[U.host_row_count++] = (HostRow){true, i};
     U.host_sel = L->host_chosen ? L->host : 0;
     U.host_top = U.host_sel >= HOST_ROWS ? U.host_sel - HOST_ROWS + 1 : 0;
@@ -1176,19 +1539,13 @@ static void add_host_confirm(int app) {
     const AppEntry *a = &U.apps[app];
     char hex[17];
     hosts_hex(a->id, hex);
-    if (!U.lib.hs.spare_count) {
-        message(C_WARN, "No free slot", "Every slot of the install image is in use. Build one with more slots on the PC "
-                "(build_host_image.py).");
-        return;
-    }
     U.act = ACT_ADD_HOST;
     U.act_arg = app;
     U.dlg = DLG_CONFIRM;
     U.dlg_color = C_ACCENT;
     snprintf(U.dlg_title, sizeof(U.dlg_title), "Use %s as a host?", a->name[0] ? a->name : hex);
-    snprintf(U.dlg_body, sizeof(U.dlg_body), "It takes a free slot (%d left) and still plays as itself until you put a "
-             "game in it.\n\nAfterwards: restart, %s, start it once and open SeedSwap again.",
-             U.lib.hs.spare_count, lib_boot_step(&U.lib, false));
+    snprintf(U.dlg_body, sizeof(U.dlg_body), "It still plays as itself until you put a game in it. No restart is "
+             "needed.");
 }
 
 static void hosts_choose(void) {
@@ -1216,7 +1573,7 @@ static void library_activate(void) {
     int i = U.sel[TAB_LIBRARY];
     Game *g = &L->games[i];
     const char *why = lib_switch_blocker(L, i);
-    if (g->active) { message(C_ACCENT, g->name, "%s", when_text()); return; }
+    if (g->active) { message(C_ACCENT, g->name, "%s", when_text_for(!g->builtin)); return; }
     const Host *other = !g->builtin ? lib_game_host(L, g) : NULL;
     if (other && L->host_chosen && g->host != L->host) {   // in another host: move it here, with its save
         const char *mwhy = lib_move_blocker(L, i);
@@ -1249,8 +1606,12 @@ static void library_activate(void) {
     U.act_arg = i;
     U.dlg_color = warn[0] ? C_WARN : C_ACCENT;
     snprintf(U.dlg_title, sizeof(U.dlg_title), "Switch to %s?", g->name);
-    snprintf(U.dlg_body, sizeof(U.dlg_body), "%sYour save for %s is kept, and %s %s. %s", warn, from, g->name,
-             g->slot ? "picks up where you left off" : "starts with a new save", when_text());
+    if (lib_self_hosted(L, g) || (a >= 0 && lib_self_hosted(L, &L->games[a])))
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "%sBoth are %s, so the save stays as it is. %s", warn,
+                 lib_host(L)->name, when_text_for(!g->builtin));
+    else
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "%sYour save for %s is kept, and %s %s. %s", warn, from, g->name,
+                 g->slot ? "picks up where you left off" : "starts with a new save", when_text_for(!g->builtin));
 }
 
 // ---- Convert
@@ -1265,62 +1626,62 @@ static const char *dump_kind(const NspInfo *n) {
 }
 
 static void draw_convert(void) {
-    const int rowh = 84, per = LIST_H / rowh;
+    const int rowh = 88, per = LIST_H / rowh;
     ensure_visible(TAB_CONVERT, U.nsp_count, per);
     Rect area = {LEFT_X, LIST_Y, LEFT_W, per * rowh};
     if (!U.nsp_count) {
         panel((Rect){area.x, area.y, area.w, LIST_H - 8});
         gfx_text(FONT_BODY_BOLD, area.x + 28, area.y + 28, C_TEXT, "No game dumps found");
-        gfx_text_wrap(FONT_SMALL, area.x + 28, area.y + 64, area.w - 56, 6, C_DIM,
-                      "Put your dumps (.nsp, .nsz, .xci or .xcz) in SD:/seedswap/nsp or the root of the SD card, then "
-                      "press Y.");
+        char hint[220];
+        snprintf(hint, sizeof(hint), "Put your dumps (.nsp, .nsz, .xci, .xcz or .nup) in SD:%s or the root of the SD "
+                 "card, then press Y.", NSP_DIR);
+        gfx_text_wrap(FONT_SMALL, area.x + 28, area.y + 64, area.w - 56, 6, C_DIM, hint);
     }
+    list_rows(area, rowh, U.scroll[TAB_CONVERT], U.nsp_count, per, U.sel[TAB_CONVERT]);
     for (int k = 0; k < per && U.scroll[TAB_CONVERT] + k < U.nsp_count; k++) {
         int i = U.scroll[TAB_CONVERT] + k;
         NspInfo *n = &U.nsps[i];
-        Rect r = {area.x, area.y + k * rowh, area.w, rowh - 8};
-        bool sel = i == U.sel[TAB_CONVERT];
-        gfx_round(r, 16, sel ? C_SEL : C_PANEL);
-        if (sel) gfx_round_outline(r, 16, 2, C_ACCENT);
-        Color kc = n->kind == NSP_BASE ? C_ACCENT : n->kind == NSP_UPDATE ? C_INFO : n->kind == NSP_DLC ? C_WARN : C_FAINT;
-        gfx_round((Rect){r.x + 14, r.y + 14, 48, 48}, 12, RGBA(kc & 0xff, (kc >> 8) & 0xff, (kc >> 16) & 0xff, 45));
-        text_center(FONT_BODY_BOLD, (Rect){r.x + 14, r.y + 14, 48, 48}, kc,
-                    n->kind == NSP_BASE ? "G" : n->kind == NSP_UPDATE ? "U" : n->kind == NSP_DLC ? "D" : "?");
-        gfx_text_ellipsis(FONT_BODY_BOLD, r.x + 78, r.y + 10, r.w - 96, C_TEXT, n->name[0] ? n->name : n->file);
+        Rect r = {area.x, area.y + k * rowh, area.w, rowh};
+        Color kc = n->kind == NSP_BASE ? C_GOOD : n->kind == NSP_UPDATE ? C_INFO : n->kind == NSP_DLC ? C_WARN : C_FAINT;
+        Rect badge = {r.x + 14, r.y + 14, 60, 60};
+        gfx_round(badge, 12, tint(kc, 45));
+        text_center(FONT_TITLE, badge, kc, n->kind == NSP_BASE ? "G" : n->kind == NSP_UPDATE ? "U" : n->kind == NSP_DLC ? "D" : "?");
+        gfx_text_ellipsis(FONT_BODY, r.x + 92, r.y + 14, r.w - 108, C_TEXT, n->name[0] ? n->name : n->file);
         char sub[96], sz[32];
         fmt_bytes(n->size, sz, sizeof(sz));
         snprintf(sub, sizeof(sub), "%s%s%s  \xe2\x80\xa2  %s", dump_kind(n), n->version[0] ? "  \xe2\x80\xa2  " : "",
                  n->version, sz);
-        gfx_text_ellipsis(FONT_SMALL, r.x + 78, r.y + 42, r.w - 96, C_DIM, sub);
+        gfx_text_ellipsis(FONT_SMALL, r.x + 92, r.y + 48, r.w - 108, C_DIM, sub);
     }
     scrollbar(area, U.scroll[TAB_CONVERT], U.nsp_count, per);
 
     Rect d = {RIGHT_X, LIST_Y, RIGHT_W, LIST_H - 8};
     panel(d);
-    int x = d.x + 28, w = d.w - 56, y = d.y + 24;
+    int x = d.x + 20, w = d.w - 40, y = d.y + 20;
     char v[200], sz[32];
     if (U.nsp_count) {
         NspInfo *n = &U.nsps[U.sel[TAB_CONVERT]];
         if (!n->inspected) nsp_inspect(n);
         y += gfx_text_wrap(FONT_TITLE, x, y, w, 2, C_TEXT, n->name[0] ? n->name : n->file) + 6;
         gfx_text_ellipsis(FONT_SMALL, x, y, w, C_FAINT, n->path);
-        y += 40;
+        y += 36;
         snprintf(v, sizeof(v), "%s (%s)", dump_kind(n), n->container);
         info_row(x, y, w, "Content", v, C_TEXT);
-        y += 36;
+        y += INFO_H;
         if (n->title_id) snprintf(v, sizeof(v), "%016llX", (unsigned long long)n->title_id);
         else snprintf(v, sizeof(v), "unknown");
         info_row(x, y, w, "Title ID", v, C_TEXT);
-        y += 36;
+        y += INFO_H;
         fmt_bytes(n->size, sz, sizeof(sz));
-        if (n->ok && !n->files) snprintf(v, sizeof(v), "%s, cartridge image", sz);
+        if (n->ok && nup_is_name(n->path)) snprintf(v, sizeof(v), "%s, game files", sz);
+        else if (n->ok && !n->files) snprintf(v, sizeof(v), "%s, cartridge image", sz);
         else if (n->ok) snprintf(v, sizeof(v), "%s, %d NCA%s%s%s", sz, n->ncas, n->ncas == 1 ? "" : "s", n->ticket ? ", ticket" : ", no ticket",
                             n->cnmt ? "" : ", no CNMT");
         else snprintf(v, sizeof(v), "%s: %s", sz, n->err[0] ? n->err : "not read");
         info_row(x, y, w, "Package", v, n->ok ? C_TEXT : C_BAD);
-        y += 36;
+        y += INFO_H;
         int gi = n->title_id ? find_by_title(nsp_base_id(n->title_id)) : -1;
-        Color lc = gi >= 0 ? C_ACCENT : C_DIM;
+        Color lc = gi >= 0 ? C_GOOD : C_DIM;
         if (gi >= 0 && n->kind != NSP_DLC) {
             // a base game or an update of a game the library holds: newer, the same, or older?
             const Game *lg = &U.lib.games[gi];
@@ -1341,22 +1702,30 @@ static void draw_convert(void) {
         } else if (n->kind == NSP_BASE) snprintf(v, sizeof(v), "Not in the library yet");
         else snprintf(v, sizeof(v), "Its game isn't in the library");
         info_row(x, y, w, "Library", v, lc);
-        y += 36;
+        y += INFO_H;
     } else {
         gfx_text(FONT_TITLE, x, y, C_TEXT, "Add games");
         y += 60;
     }
     snprintf(v, sizeof(v), "%s", U.keys_path[0] ? U.keys_path : "not found (SD:/switch/prod.keys)");
-    info_row(x, y, w, "prod.keys", v, U.keys_path[0] ? C_ACCENT : C_WARN);
+    info_row(x, y, w, "prod.keys", v, U.keys_path[0] ? C_GOOD : C_WARN);
+    y += INFO_H;
+    // optional: title keys for dumps without a usable ticket
+    info_row(x, y, w, "title.keys", U.title_keys ? U.title_keys : "not found (SD:/switch/title.keys)",
+             U.title_keys ? C_GOOD : C_DIM);
     const NspInfo *sel = U.nsp_count ? &U.nsps[U.sel[TAB_CONVERT]] : NULL;
     if (sel && sel->kind == NSP_DLC)
-        notice_bottom(d.x + 24, d.y + d.h - 24, d.w - 48, C_ACCENT, "DLC",
+        notice_bottom(d.x + 20, d.y + d.h - 20, d.w - 40, C_WARN, "DLC",
                "Press A to add this DLC to its game. Press A again to remove it.");
     else if (sel && sel->kind == NSP_UPDATE)
-        notice_bottom(d.x + 24, d.y + d.h - 24, d.w - 48, C_INFO, "Update",
+        notice_bottom(d.x + 20, d.y + d.h - 20, d.w - 40, C_INFO, "Update",
                "Press A to update the game. The base game's dump has to be on the SD card too. Your save is kept.");
+    else if (sel && nup_is_name(sel->path))
+        notice_bottom(d.x + 20, d.y + d.h - 20, d.w - 40, C_GOOD, "Game",
+               sel->with_update ? "Press A to add this game to the library. The update in the file is included."
+                                : "Press A to add this game to the library.");
     else
-        notice_bottom(d.x + 24, d.y + d.h - 24, d.w - 48, C_ACCENT, "Game",
+        notice_bottom(d.x + 20, d.y + d.h - 20, d.w - 40, C_GOOD, "Game",
                "Press A to add this game to the library. An update for it on the SD card is included.");
 }
 
@@ -1409,6 +1778,20 @@ static void plan_newer_update(const NspInfo *base) {
 }
 
 static void convert_dumps(const NspInfo *n) {
+    if (nup_is_name(n->path)) {   // a .nup holds its update and needs no keys
+        char err[400];
+        begin_progress("Reading the dump");
+        progress_cb(-1, n->name[0] ? n->name : n->file);
+        bool ok = convert_plan(&U.lib, n->path, NULL, U.keys_path, &U.plan, err, sizeof(err));
+        U.dlg = DLG_NONE;
+        if (!ok) {
+            message(C_BAD, "The dump cannot be used", "%s", err);
+            return;
+        }
+        U.allow_older = false;
+        convert_confirm(0);
+        return;
+    }
     if (!U.keys_path[0]) {
         message(C_WARN, "prod.keys is missing", "Put your console's prod.keys at SD:/switch/prod.keys.");
         return;
@@ -1473,11 +1856,11 @@ static void convert_confirm(int k) {
     }
     char size[32], ver[96], lib[560] = "";
     fmt_bytes((int64_t)p->romfs_size, size, sizeof(size));
-    if (U.plan.has_update && p->with_update)
-        snprintf(ver, sizeof(ver), "%s%s (update v%u)", U.plan.display_version[0] ? "v" : "", U.plan.display_version,
-                 U.plan.update_version);
-    else snprintf(ver, sizeof(ver), "%s%s (base game v%u)", U.plan.display_version[0] ? "v" : "", U.plan.display_version,
-                  U.plan.base_version);
+    bool upd = U.plan.has_update && p->with_update;
+    unsigned code = upd ? U.plan.update_version : U.plan.base_version;
+    if (U.plan.display_version[0])
+        snprintf(ver, sizeof(ver), "v%s (%s v%u)", U.plan.display_version, upd ? "update" : "base game", code);
+    else snprintf(ver, sizeof(ver), "%s v%u", upd ? "Update" : "Base game", code);
     bool older = false;
     if (p->library >= 0) {
         const Game *g = &U.lib.games[p->library];
@@ -1509,27 +1892,63 @@ static void home_offer(void) {
         message(C_WARN, "Not a game", "Only a base game (with or without its update) can go on HOME.");
         return;
     }
-    const NspInfo *base, *update;
-    if (!pick_dumps(n, &base, &update)) {
+    const NspInfo *base = n, *update = NULL;
+    const char *base_path = n->path;
+    char err[400];
+    home_stub_drop();
+    U.home_nup[0] = 0;
+    if (nup_is_name(n->path)) {   // a .nup has no packages: a small one is made from its code (nupkg.h)
+        snprintf(U.home_nup, sizeof(U.home_nup), "%s", n->path);
+        begin_progress("Reading the dump");
+        if (!nupkg_build(n->path, U.home_stub, sizeof(U.home_stub), home_progress, err, sizeof(err))) {
+            message(C_BAD, "Can't add to HOME", "%s", err);
+            return;
+        }
+        base_path = U.home_stub;
+    } else if (!pick_dumps(n, &base, &update)) {
         if (n->cnmts < 2) {
             message(C_WARN, "Base game needed", "%s is an update. Put the base game's dump on the SD card too.", n->name);
             return;
         }
         base = n;   // it may hold the base game too
         update = NULL;
-    }
-    char err[400];
+        base_path = base->path;
+    } else base_path = base->path;
     begin_progress("Reading the dumps");
     progress_cb(-1, update ? "The base game and its update" : "The base game");
-    bool ok = home_check(base->path, update ? update->path : NULL, U.keys_path, &U.home, err, sizeof(err));
+    bool ok = home_check(base_path, update ? update->path : NULL, U.keys_path, &U.home, err, sizeof(err));
     U.dlg = DLG_NONE;
     if (!ok) {
+        home_stub_drop();
         message(C_BAD, "Can't add to HOME", "%s", err);
         return;
     }
-    snprintf(U.home_base, sizeof(U.home_base), "%s", base->path);
+    snprintf(U.home_base, sizeof(U.home_base), "%s", base_path);
     snprintf(U.home_update, sizeof(U.home_update), "%s", update ? update->path : "");
     U.home_ours = home_is_ours(U.home.app_id);
+    if (U.home_nup[0]) {   // one press: into the library when it isn't there, onto HOME, into its own host
+        int gi = game_by_title(U.home.app_id);
+        bool convert = gi < 0 || !game_has_files(&U.lib.games[gi]);
+        const char *why = home_nup_blocker(U.home.app_id);
+        if (!why && convert)
+            why = convert_plan(&U.lib, U.home_nup, NULL, U.keys_path, &U.plan, err, sizeof(err))
+                      ? convert_blocker(&U.lib, &U.plan, 0, false) : err;
+        if (why) {
+            home_stub_drop();
+            message(C_BAD, "Can't add to HOME", "%s", why);
+            return;
+        }
+        U.act = ACT_HOME_ADD;
+        U.dlg = DLG_CONFIRM;
+        U.dlg_color = C_ACCENT;
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Add %s to HOME?", U.home.name);
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "%s puts it on HOME with its own icon. %sIt starts only while kaiHEN is "
+                 "running, and keeps its own save.%s%s%s%s", convert ? "Adds the game to the library and" : "Takes the game "
+                 "from the library and", convert ? "This takes a while for a big game. " : "",
+                 U.home.signer[0] ? " It starts with the signature of host " : "", U.home.signer, U.home.signer[0] ? "." : "",
+                 U.home_ours ? "\n\nSeedSwap added it before: A puts it there again, X takes it off HOME." : "");
+        return;
+    }
     char size[32], ver[48];
     fmt_bytes(U.home.bytes, size, sizeof(size));
     if (U.home.display_version[0]) snprintf(ver, sizeof(ver), "v%s", U.home.display_version);
@@ -1541,7 +1960,7 @@ static void home_offer(void) {
     char signer[96] = "";
     if (U.home.signer[0]) snprintf(signer, sizeof(signer), " It starts with the signature of host %s.", U.home.signer);
     snprintf(U.dlg_body, sizeof(U.dlg_body), "Installs it on the SD card with its own HOME icon (%s, %s). "
-             "It starts only while the loader is in, and keeps its own save.%s%s", ver, size, signer,
+             "It starts only while kaiHEN is running, and keeps its own save.%s%s", ver, size, signer,
              U.home_ours ? "\n\nSeedSwap added it before: A puts it there again, X takes it off HOME." : "");
 }
 
@@ -1584,7 +2003,7 @@ static void convert_activate(void) {
                      g->dlc_names[0] ? g->dlc_names : n->name);
         return;
     }
-    if (!U.keys_path[0]) {
+    if (!U.keys_path[0] && !nup_is_name(n->path)) {   // a .nup needs no keys
         U.dlg = DLG_NONE;
         message(C_WARN, "prod.keys is missing", "Put your console's prod.keys at SD:/switch/prod.keys.");
         return;
@@ -1612,19 +2031,19 @@ static void draw_saves(void) {
     Library *L = &U.lib;
     Rect c = {LEFT_X, LIST_Y, LEFT_W, LIST_H - 8};
     panel(c);
-    int x = c.x + 28, w = c.w - 56, y = c.y + 24;
+    int x = c.x + 20, w = c.w - 40, y = c.y + 20;
     char v[160], b[32];
     snprintf(v, sizeof(v), "%s save", lib_host(L)->name);
     gfx_text_ellipsis(FONT_TITLE, x, y, w, C_TEXT, v);
     y += 50;
     info_row(x, y, w, "Play user", L->play_user_set ? L->play_user_name : "Not chosen (press Y)",
              L->play_user_set ? C_TEXT : C_WARN);
-    y += 34;
+    y += INFO_H;
     if (L->play_user_set)
         snprintf(v, sizeof(v), "%.8s\xe2\x80\xa6%s", L->play_user_hex, L->play_user_hex + 24);
     else snprintf(v, sizeof(v), "-");
     info_row(x, y, w, "User ID", v, C_DIM);
-    y += 34;
+    y += INFO_H;
     if (!L->play_user_has_save) snprintf(v, sizeof(v), "No save yet");
     else if (!L->current_save_ok) snprintf(v, sizeof(v), "Could not read it");
     else {
@@ -1632,66 +2051,279 @@ static void draw_saves(void) {
         snprintf(v, sizeof(v), "%d file%s, %s", L->current_save.files, L->current_save.files == 1 ? "" : "s", b);
     }
     info_row(x, y, w, "Now holds", v, L->current_save_ok ? C_TEXT : C_WARN);
-    y += 34;
+    y += INFO_H;
     int a = lib_active(L);
     info_row(x, y, w, "Belongs to", a >= 0 ? L->games[a].name : "-", C_TEXT);
-    y += 50;
+    y += INFO_H + 18;
     gfx_text(FONT_BODY_BOLD, x, y, C_TEXT, "Kept game saves");
-    y += 36;
+    y += 38;
     int shown = 0;
     for (int i = 0; i < L->count && y < c.y + c.h - 120; i++) {
         const Game *g = &L->games[i];
         if (!g->slot) continue;
         fmt_bytes(g->slot_stats.bytes, b, sizeof(b));
         snprintf(v, sizeof(v), "%d file%s, %s", g->slot_stats.files, g->slot_stats.files == 1 ? "" : "s", b);
-        gfx_circle(x + 5, y + 13, 4, C_ACCENT);
-        gfx_text_ellipsis(FONT_BODY, x + 20, y, w - 200, C_TEXT, g->name);
-        gfx_text(FONT_SMALL, x + w - gfx_text_width(FONT_SMALL, v), y + 2, C_DIM, v);
-        y += 32;
+        int vw = gfx_text_width(FONT_SMALL, v);
+        gfx_circle(x + 5, y + 15, 4, C_ACCENT);
+        gfx_text_ellipsis(FONT_BODY, x + 20, y, w - 20 - vw - 16, C_TEXT, g->name);
+        gfx_text(FONT_SMALL, x + w - vw, y + 3, C_DIM, v);
+        y += 34;
         shown++;
     }
     if (!shown) gfx_text(FONT_SMALL, x, y, C_DIM, "None yet.");
     if (!L->play_user_set)
-        notice_bottom(c.x + 24, c.y + c.h - 24, c.w - 48, C_WARN, NULL, "Press Y to choose who plays.");
+        notice_bottom(c.x + 20, c.y + c.h - 20, c.w - 40, C_WARN, NULL, "Press Y to choose who plays.");
 
     // backups
     Rect d = {RIGHT_X, LIST_Y, RIGHT_W, LIST_H - 8};
     panel(d);
     snprintf(v, sizeof(v), "Backups (%d)", L->backup_count);
-    gfx_text(FONT_TITLE, d.x + 28, d.y + 24, C_TEXT, v);
-    gfx_text(FONT_SMALL, d.x + 28, d.y + 62, C_FAINT, "Made before every switch. The last 30 are kept.");
-    const int rowh = 64, per = (d.h - 112) / rowh;
+    gfx_text(FONT_TITLE, d.x + 20, d.y + 20, C_TEXT, v);
+    gfx_text(FONT_SMALL, d.x + 20, d.y + 60, C_DIM, "Made before every switch. The last 30 are kept.");
+    const int rowh = 72, per = (d.h - 112) / rowh;
     ensure_visible(TAB_SAVES, L->backup_count, per);
-    Rect area = {d.x + 20, d.y + 96, d.w - 40 - 10, per * rowh};
-    if (!L->backup_count) gfx_text_wrap(FONT_BODY, area.x + 8, area.y + 8, area.w - 16, 3, C_DIM, "No backups yet. Press X to make one now.");
+    Rect area = {d.x + 10, d.y + 96, d.w - 20 - 10, per * rowh};
+    if (!L->backup_count) gfx_text_wrap(FONT_BODY, area.x + 10, area.y + 8, area.w - 16, 3, C_DIM, "No backups yet. Press X to make one now.");
+    list_rows(area, rowh, U.scroll[TAB_SAVES], L->backup_count, per, U.sel[TAB_SAVES]);
     for (int k = 0; k < per && U.scroll[TAB_SAVES] + k < L->backup_count; k++) {
         int i = U.scroll[TAB_SAVES] + k;
         const Backup *bk = &L->backups[i];
-        Rect r = {area.x, area.y + k * rowh, area.w, rowh - 8};
-        bool sel = i == U.sel[TAB_SAVES];
-        gfx_round(r, 14, sel ? C_SEL : C_PANEL);
-        if (sel) gfx_round_outline(r, 14, 2, C_ACCENT);
+        Rect r = {area.x, area.y + k * rowh, area.w, rowh};
         int gi = find_game(bk->game);
-        gfx_text(FONT_BODY_BOLD, r.x + 18, r.y + 14, C_TEXT, bk->when);
+        gfx_text(FONT_BODY, r.x + 18, r.y + 10, C_TEXT, bk->when);
         fmt_bytes(bk->st.bytes, b, sizeof(b));
         snprintf(v, sizeof(v), "%s  \xe2\x80\xa2  %d file%s, %s", gi >= 0 ? L->games[gi].name : bk->game, bk->st.files,
                  bk->st.files == 1 ? "" : "s", b);
-        gfx_text_ellipsis(FONT_SMALL, r.x + 220, r.y + 16, r.w - 236, C_DIM, v);
+        gfx_text_ellipsis(FONT_SMALL, r.x + 18, r.y + 42, r.w - 36, C_DIM, v);
+
     }
     scrollbar(area, U.scroll[TAB_SAVES], L->backup_count, per);
 }
 
+// ---- Mods
+static void load_mods(void) {
+    Library *L = &U.lib;
+    U.mod_row_count = 0;
+    for (int i = 0; i < L->count; i++) {
+        ModSet *s = &U.mod_sets[i];
+        if (lib_mods_scan(L, i, s) < 0) continue;
+        for (int k = 0; k < s->count; k++) U.mod_rows[U.mod_row_count++] = (ModRow){i, k};
+        if (!s->count && (s->applied || s->partial)) U.mod_rows[U.mod_row_count++] = (ModRow){i, -1};
+    }
+    U.ktitle_count = lib_kaihen_titles(L, U.ktitles, KAIHEN_TITLES_MAX);
+    for (int i = 0; i < U.ktitle_count; i++) {
+        const KaihenTitle *t = &U.ktitles[i];
+        ModSet *s = &U.mod_sets[MAX_GAMES + i];
+        Game *g = &U.kgames[i];
+        memset(g, 0, sizeof(*g));
+        snprintf(g->id, sizeof(g->id), "%016llx", (unsigned long long)t->id);
+        snprintf(g->name, sizeof(g->name), "%s", t->name);
+        g->title_id = t->id;
+        mods_scan(t->id, t->rec, s);
+        for (int k = 0; k < s->count; k++) U.mod_rows[U.mod_row_count++] = (ModRow){MAX_GAMES + i, k};
+        if (!s->count && s->applied) U.mod_rows[U.mod_row_count++] = (ModRow){MAX_GAMES + i, -1};
+    }
+    U.mods_loaded = true;
+}
+
+// a mod's state: the tag on its row and a line for the details
+static void mod_state(const ModSet *s, int k, const char **tag, Color *c, const char **line) {
+    if (k < 0) { *tag = "Built in"; *c = C_WARN; *line = "Its folder is gone. Press X to take it off."; return; }
+    const ModInfo *m = &s->mods[k];
+    if (m->problem[0]) { *tag = "Can't use"; *c = C_BAD; *line = m->problem; }
+    else if (m->on && m->applied) { *tag = "Built in"; *c = C_GOOD; *line = NULL; }
+    else if (m->on) { *tag = "On"; *c = C_WARN; *line = "Not built in yet. Press X."; }
+    else if (m->applied) { *tag = "Off"; *c = C_WARN; *line = "Still built in. Press X to take it out."; }
+    else { *tag = "Off"; *c = C_FAINT; *line = NULL; }
+}
+
+static void draw_mods(void) {
+    Library *L = &U.lib;
+    if (!U.mods_loaded) load_mods();
+    Rect d = {RIGHT_X, LIST_Y, RIGHT_W, LIST_H - 8};
+    if (!U.mod_row_count) {
+        Rect c = {LEFT_X, LIST_Y, EDGE_X + EDGE_W - LEFT_X, LIST_H - 8};
+        panel(c);
+        int x = c.x + 28, w = c.w - 56, y = c.y + 28;
+        gfx_text(FONT_TITLE, x, y, C_TEXT, "No mods yet");
+        y += 56;
+        char where[320];
+        snprintf(where, sizeof(where), "Put each mod in its own folder under SD:%s/<title ID>/, laid out as for "
+                 "LayeredFS: romfs/ for game files, exefs/ for code, exefs_patches/ for IPS and pchtxt patches.", MODS_DIR);
+        y += gfx_text_wrap(FONT_BODY, x, y, w, 4, C_DIM, where) + 18;
+        gfx_text_wrap(FONT_BODY, x, y, w, 4, C_DIM,
+                      "SeedSwap builds them into the game's files, so they work in any host, for Switch 1 and "
+                      "Switch 2 games. The title ID is on the game's Library page.");
+        return;
+    }
+    const int rowh = 76, per = LIST_H / rowh;
+    ensure_visible(TAB_MODS, U.mod_row_count, per);
+    Rect area = {LEFT_X, LIST_Y, LEFT_W, per * rowh};
+    list_rows(area, rowh, U.scroll[TAB_MODS], U.mod_row_count, per, U.sel[TAB_MODS]);
+    for (int k = 0; k < per && U.scroll[TAB_MODS] + k < U.mod_row_count; k++) {
+        const ModRow *mr = &U.mod_rows[U.scroll[TAB_MODS] + k];
+        const Game *g = row_game(mr->game);
+        const ModSet *s = &U.mod_sets[mr->game];
+        Rect r = {area.x, area.y + k * rowh, area.w, rowh};
+        game_icon(g, (Rect){r.x + 14, r.y + 14, 48, 48}, false);
+        const char *tag, *line;
+        Color c;
+        mod_state(s, mr->mod, &tag, &c, &line);
+        int tw = gfx_text_width(FONT_SMALL, tag) + 22, bx = r.x + r.w - 16 - tw;
+        pill(bx, r.y + 12, tag, tint(c, 45), c);
+        gfx_text_ellipsis(FONT_BODY, r.x + 78, r.y + 12, bx - (r.x + 78) - 10, C_TEXT,
+                          mr->mod >= 0 ? s->mods[mr->mod].name : "Mods built in");
+        gfx_text_ellipsis(FONT_SMALL, r.x + 78, r.y + 44, r.w - 94, C_DIM, g->name);
+    }
+    scrollbar(area, U.scroll[TAB_MODS], U.mod_row_count, per);
+
+    // detail
+    panel(d);
+    const ModRow *mr = &U.mod_rows[U.sel[TAB_MODS]];
+    const Game *g = row_game(mr->game);
+    const ModSet *s = &U.mod_sets[mr->game];
+    const ModInfo *m = mr->mod >= 0 ? &s->mods[mr->mod] : NULL;
+    bool kai = row_kaihen(mr->game) != NULL;
+    int x = d.x + 20, w = d.w - 40, y = d.y + 20;
+    y += gfx_text_wrap(FONT_TITLE, x, y, w, 2, C_TEXT, m ? m->name : "Mods built in");
+    gfx_text_ellipsis(FONT_BODY, x, y + 2, w, C_DIM, g->name);
+    y += gfx_line_height(FONT_BODY) + 12;
+    const char *tag, *line;
+    Color c;
+    mod_state(s, mr->mod, &tag, &c, &line);
+    pill(x, y, tag, tint(c, 45), c);
+    y += 28 + 18;
+    char v[200], a[32];
+    if (m) {
+        if (m->romfs_files) {
+            fmt_bytes(m->romfs_bytes, a, sizeof(a));
+            snprintf(v, sizeof(v), "%d file%s, %s", m->romfs_files, m->romfs_files == 1 ? "" : "s", a);
+        } else snprintf(v, sizeof(v), "None");
+        info_row(x, y, w, "Game files", v, m->romfs_files ? C_TEXT : C_DIM);
+        y += INFO_H;
+        v[0] = 0;
+        if (m->patches) snprintf(v, sizeof(v), "%d patch%s", m->patches, m->patches == 1 ? "" : "es");
+        if (m->modules)
+            snprintf(v + strlen(v), sizeof(v) - strlen(v), "%s%d module%s", v[0] ? ", " : "", m->modules,
+                     m->modules == 1 ? "" : "s");
+        info_row(x, y, w, "Code", v[0] ? v : "None", v[0] ? C_TEXT : C_DIM);
+        y += INFO_H;
+    }
+    int usable = 0;
+    for (int i = 0; i < s->count; i++) usable += !s->mods[i].problem[0];
+    snprintf(v, sizeof(v), "%d of %d %s", s->applied, usable, kai ? "in kaiHEN's folder" : "built in");
+    info_row(x, y, w, "This game", v, C_TEXT);
+    y += INFO_H;
+    snprintf(v, sizeof(v), "%016llX", (unsigned long long)g->title_id);
+    info_row(x, y, w, "Folder", v, C_DIM);
+    y += INFO_H;
+    // what X does, or why it can't yet
+    const char *why = row_blocker(mr->game), *nt = NULL, *nb = NULL;
+    char body[300];
+    Color nc = C_INFO;
+    int on = mods_on(s);
+    if (why) nt = kai ? "Can't copy yet" : "Can't build in yet", nb = why, nc = C_WARN;
+    else if (s->partial) nt = "Stopped part way", nb = "Press X to build the mods in again.", nc = C_WARN;
+    else if (m && m->problem[0]) nt = "Can't use this mod", nb = m->problem, nc = C_BAD;
+    else if (s->pending) {
+        if (on && kai)
+            snprintf(body, sizeof(body), "Press X to copy %d mod%s into kaiHEN's folder for %s.", on, on == 1 ? "" : "s",
+                     g->name);
+        else if (on) snprintf(body, sizeof(body), "Press X to build %d mod%s into %s.", on, on == 1 ? "" : "s", g->name);
+        else snprintf(body, sizeof(body), "Press X to take the mods off %s.", g->name);
+        nt = "Changes waiting", nb = body;
+    }
+    int note_bottom = d.y + d.h - 20;
+    if (nb) {
+        notice_bottom(x, note_bottom, w, nc, nt, nb);
+        note_bottom -= notice_height(w, nt, nb) + 12;
+    }
+    if (line && !nb && note_bottom - y > 30)
+        gfx_text_wrap(FONT_SMALL, x, y + 8, w, 2, c == C_FAINT ? C_DIM : c, line);
+    else if (kai && !nb && note_bottom - y > 60)
+        gfx_text_wrap(FONT_SMALL, x, y + 8, w, 3, C_DIM,
+                      "This game runs as itself: kaiHEN reads its mods when it starts. kaiHEN can't patch code "
+                      "stored with ZBIC, as most Switch 2 games have it.");
+    else if (ADD_TO_HOME && !kai && !lib_self_hosted(L, g) && home_is_ours(g->title_id) && note_bottom - y > 60)
+        gfx_text_wrap(FONT_SMALL, x, y + 8, w, 3, C_DIM,
+                      "From HOME the game reads its installed files. For mods there, make it a host (-) and switch "
+                      "this copy into it.");
+}
+
+static void mods_toggle(void) {
+    if (!U.mod_row_count) return;
+    const ModRow *mr = &U.mod_rows[U.sel[TAB_MODS]];
+    if (mr->mod < 0) return;
+    ModSet *s = &U.mod_sets[mr->game];
+    ModInfo *m = &s->mods[mr->mod];
+    if (m->problem[0]) { message(C_WARN, m->name, "%s", m->problem); return; }
+    const KaihenTitle *kt = row_kaihen(mr->game);
+    if (kt ? !mods_set_on(kt->rec, m->name, !m->on) : !lib_mods_set_on(&U.lib, mr->game, m->name, !m->on)) {
+        message(C_BAD, "Not changed", "mods.ini could not be written.");
+        return;
+    }
+    m->on = !m->on;
+    mods_update_pending(s);
+}
+
+static void mods_confirm(void) {
+    if (!U.mod_row_count) return;
+    Library *L = &U.lib;
+    int gi = U.mod_rows[U.sel[TAB_MODS]].game;
+    const Game *g = row_game(gi);
+    const ModSet *s = &U.mod_sets[gi];
+    const char *why = row_blocker(gi);
+    bool kai = row_kaihen(gi) != NULL;
+    (void)L;
+    if (why) { message(C_WARN, kai ? "Can't copy yet" : "Can't build in yet", "%s", why); return; }
+    int on = mods_on(s);
+    if (!on && !s->applied && !s->partial) {
+        message(C_INFO, "Nothing to build in", "Turn a mod on with A first.");
+        return;
+    }
+    int64_t bytes = 0;
+    for (int i = 0; i < s->count; i++)
+        if (s->mods[i].on && !s->mods[i].problem[0]) bytes += s->mods[i].romfs_bytes;
+    char size[32];
+    fmt_bytes(bytes, size, sizeof(size));
+    U.dlg = DLG_CONFIRM;
+    U.act = ACT_MODS_APPLY;
+    U.act_arg = gi;
+    U.dlg_color = C_ACCENT;
+    if (on && kai) {
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Copy mods for %s?", g->name);
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "%d mod%s go%s into kaiHEN's folder for the game%s%s%s. kaiHEN loads "
+                 "them when the game starts. Mods that are off come out again.\n\nB stops it.", on, on == 1 ? "" : "s",
+                 on == 1 ? "es" : "", bytes ? " (" : "", bytes ? size : "", bytes ? " to copy)" : "");
+    } else if (on) {
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Build mods into %s?", g->name);
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "%d mod%s go%s into the game's files on the SD card%s%s%s. Mods that "
+                 "are off come out again.\n\nB stops it.", on, on == 1 ? "" : "s", on == 1 ? "es" : "",
+                 bytes ? " (" : "", bytes ? size : "", bytes ? " to copy)" : "");
+    } else {
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Take the mods off %s?", g->name);
+        snprintf(U.dlg_body, sizeof(U.dlg_body), kai ? "SeedSwap's copies come out of kaiHEN's folder."
+                                                     : "The game goes back to its own files.");
+    }
+}
+
 // ---- Log
 static void draw_log(void) {
-    Rect d = {LEFT_X, LIST_Y, SCREEN_W - 64, LIST_H - 8};
+    Rect d = {LEFT_X, LIST_Y, EDGE_X + EDGE_W - LEFT_X, LIST_H - 8};
     panel(d);
     if (!U.log) load_log();
-    int lh = gfx_line_height(FONT_SMALL), per = (d.h - 40) / lh;
+    char where[SS_PATH_MAX + 4];
+    snprintf(where, sizeof(where), "SD:%s", LOG_PATH);
+    gfx_text(FONT_SMALL, d.x + 24, d.y + 14, C_FAINT, where);
+    const char *kai = lib_kaihen_text();
+    gfx_text(FONT_SMALL, d.x + d.w - 24 - gfx_text_width(FONT_SMALL, kai), d.y + 14, C_DIM, kai);
+    gfx_fill((Rect){d.x + 24, d.y + 44, d.w - 48, 1}, C_LINE);
+    int lh = gfx_line_height(FONT_SMALL), per = (d.h - 74) / lh;
     int max_scroll = U.log_lines > per ? U.log_lines - per : 0;
     if (U.log_scroll > max_scroll) U.log_scroll = max_scroll;
     int first = U.log_lines - per - U.log_scroll;
     if (first < 0) first = 0;
-    int line = 0, y = d.y + 20;
+    int line = 0, y = d.y + 54;
     for (char *p = U.log; *p && y < d.y + d.h - lh;) {
         char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
@@ -1707,7 +2339,7 @@ static void draw_log(void) {
         p = nl + 1;
     }
     if (!U.log_lines) gfx_text(FONT_BODY, d.x + 24, d.y + 24, C_DIM, "Nothing logged yet.");
-    scrollbar((Rect){d.x + d.w - 20, d.y + 20, 0, d.h - 40}, max_scroll - U.log_scroll, U.log_lines, per);
+    scrollbar((Rect){d.x + d.w - 20, d.y + 54, 0, d.h - 74}, max_scroll - U.log_scroll, U.log_lines, per);
 }
 
 // ---- frame
@@ -1719,42 +2351,61 @@ static void redraw(void) {
 }
 
 void ui_draw(void) {
-    gfx_clear_gradient(C_BG_TOP, C_BG_BOT);
+    if (U.dlg == DLG_NONE && lib_cleanup_note()[0]) {   // once, after the start that cleaned up
+        message(C_ACCENT, "Old loader cleaned up", "%s%s", lib_cleanup_note(),
+                U.lib.old_loader_gone ? "\n\nRestart the console to turn kaiHEN's LayeredFS on." : "");
+        lib_cleanup_note_clear();
+    }
+    gfx_clear_gradient(C_BG_TOP, C_BG);
+
     draw_header();
     const char *st;
     Color sc;
     loader_status(&st, &sc);
+    draw_sidebar(st, sc);
     switch (U.tab) {
     case TAB_LIBRARY: {
         draw_library();
-        static char host_hint[96];
-        snprintf(host_hint, sizeof(host_hint), "Host: %s", U.lib.host_chosen ? lib_host(&U.lib)->name : "none");
-        Hint h[] = {{"A", "Switch"}, {"X", "Patches"}, {"-", host_hint}, {"Y", "Refresh"}, {"+", "Exit"}};
-        draw_footer(h, 5, st, sc);
+        // Y deletes here (B is what people press to close things); Convert's Y reloads the library too
+        Hint h[] = {{"A", "Switch"}, {"X", "Patches"}, {"Y", "Delete"}, {"-", "Hosts"}, {"LR", "Pages"}, {"+", "Exit"}};
+        draw_footer(h, 6);
         break;
     }
     case TAB_CONVERT: {
         draw_convert();
         bool dlc = U.nsp_count && U.nsps[U.sel[TAB_CONVERT]].kind == NSP_DLC;
-        Hint h[] = {{"A", dlc ? "Add / remove DLC" : "Convert"}, {"X", "Add to HOME"}, {"Y", "Refresh"}, {"+", "Exit"}};
+        Hint h[] = {{"A", dlc ? "Add / remove DLC" : "Convert"}, {"X", "Add to HOME"}, {"Y", "Refresh"}, {"LR", "Pages"},
+                    {"+", "Exit"}};
         bool x = ADD_TO_HOME && !dlc;
         if (!x) h[1] = h[0];
-        draw_footer(U.nsp_count ? (x ? h : h + 1) : h + 2, U.nsp_count ? (x ? 4 : 3) : 2, st, sc);
+        draw_footer(U.nsp_count ? (x ? h : h + 1) : h + 2, U.nsp_count ? (x ? 5 : 4) : 3);
         break;
     }
     case TAB_SAVES: {
         draw_saves();
-        Hint h[] = {{"A", "Restore"}, {"X", "Back up now"}, {"Y", "Play user"}, {"+", "Exit"}};
-        draw_footer(h, 4, st, sc);
+        Hint h[] = {{"A", "Restore"}, {"X", "Back up now"}, {"Y", "Play user"}, {"LR", "Pages"}, {"+", "Exit"}};
+        draw_footer(h, 5);
+        break;
+    }
+    case TAB_MODS: {
+        draw_mods();
+        const ModRow *mr = U.mod_row_count ? &U.mod_rows[U.sel[TAB_MODS]] : NULL;
+        bool on = mr && mr->mod >= 0 && U.mod_sets[mr->game].mods[mr->mod].on;
+        Hint h[] = {{"A", on ? "Turn off" : "Turn on"}, {"X", mr && row_kaihen(mr->game) ? "Copy" : "Build in"},
+                    {"Y", "Refresh"}, {"LR", "Pages"},
+                    {"+", "Exit"}};
+        bool a = mr && mr->mod >= 0 && !U.mod_sets[mr->game].mods[mr->mod].problem[0];
+        draw_footer(!mr ? h + 2 : a ? h : h + 1, !mr ? 3 : a ? 5 : 4);
         break;
     }
     case TAB_LOG: {
         draw_log();
-        Hint h[] = {{"Y", "Reload"}, {"+", "Exit"}};
-        draw_footer(h, 2, SS_ROOT "/log.txt", C_FAINT);
+        Hint h[] = {{"Y", "Reload"}, {"LR", "Pages"}, {"+", "Exit"}};
+        draw_footer(h, 3);
         break;
     }
     }
+
     draw_dialog();
 }
 
@@ -1797,10 +2448,17 @@ bool ui_input(uint64_t b) {
         } else if ((b & BTN_X) && U.act == ACT_HOME_ADD && U.home_ours) {
             U.act = ACT_HOME_REMOVE;
             run_action();
+        } else if ((b & BTN_X) && U.act == ACT_DELETE_GAME && U.del_saves_offer) {
+            U.del_saves = true;
+            run_action();
         } else if (b & BTN_B) {
             bool back = U.act == ACT_SET_USER, back_hosts = U.act == ACT_ADD_HOST;   // back to the list
             int sel = U.host_sel, top = U.host_top;
             U.dlg = DLG_NONE;
+            if (U.act == ACT_HOME_ADD) {
+                home_stub_drop();
+                U.home_nup[0] = 0;
+            }
             U.act = ACT_NONE;
             if (back) open_users_at(U.users[U.user_sel].hex);
             if (back_hosts) { open_hosts(); U.host_sel = sel; U.host_top = top; }
@@ -1822,6 +2480,7 @@ bool ui_input(uint64_t b) {
     if (b & BTN_PLUS) return false;
     if (b & (BTN_L | BTN_ZL)) { U.tab = (U.tab + TAB_COUNT - 1) % TAB_COUNT; if (U.tab == TAB_LOG) load_log(); }
     if (b & (BTN_R | BTN_ZR)) { U.tab = (U.tab + 1) % TAB_COUNT; if (U.tab == TAB_LOG) load_log(); }
+    if ((b & (BTN_L | BTN_ZL | BTN_R | BTN_ZR)) && U.tab == TAB_MODS) U.mods_loaded = false;
     int dy = (b & BTN_DOWN ? 1 : 0) - (b & BTN_UP ? 1 : 0);
     if (U.tab == TAB_LOG) {
         U.log_scroll -= dy * 3;
@@ -1829,11 +2488,16 @@ bool ui_input(uint64_t b) {
         if (b & BTN_Y) load_log();
         return true;
     }
-    int count = U.tab == TAB_LIBRARY ? U.lib.count : U.tab == TAB_CONVERT ? U.nsp_count : U.lib.backup_count;
+    int count = U.tab == TAB_LIBRARY ? U.lib.count : U.tab == TAB_CONVERT ? U.nsp_count
+              : U.tab == TAB_MODS ? U.mod_row_count : U.lib.backup_count;
     if (dy && count) U.sel[U.tab] = (U.sel[U.tab] + dy + count) % count;
     if ((b & BTN_Y) && U.tab == TAB_SAVES) {
         reload();
         open_users();
+        return true;
+    }
+    if ((b & BTN_Y) && U.tab == TAB_LIBRARY) {
+        library_delete();
         return true;
     }
     if (b & BTN_Y) reload();
@@ -1842,6 +2506,8 @@ bool ui_input(uint64_t b) {
     else if (U.tab == TAB_LIBRARY && (b & BTN_MINUS)) open_hosts();
     if (U.tab == TAB_CONVERT && (b & BTN_A) && U.nsp_count) convert_activate();
     else if (ADD_TO_HOME && U.tab == TAB_CONVERT && (b & BTN_X) && U.nsp_count) home_offer();
+    if (U.tab == TAB_MODS && (b & BTN_A)) mods_toggle();
+    else if (U.tab == TAB_MODS && (b & BTN_X)) mods_confirm();
     if (U.tab == TAB_SAVES) {
         if ((b & BTN_X) && U.lib.play_user_has_save) {
             U.act = ACT_BACKUP;

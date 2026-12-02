@@ -119,6 +119,47 @@ void gfx_round_outline(Rect r, int rad, int t, Color c) {
     }
 }
 
+// the colour at turn t (0..1) of evenly spaced stops that wrap around
+static Color conic_at(const Color *st, int n, float t) {
+    float p = (t - floorf(t)) * (float)n;
+    int i = (int)p % n, j = (i + 1) % n;
+    unsigned f = (unsigned)((p - floorf(p)) * 256.f), nf = 256 - f;
+    Color a = st[i], b = st[j];
+    return RGBA(((a & 0xff) * nf + (b & 0xff) * f) >> 8, (((a >> 8) & 0xff) * nf + ((b >> 8) & 0xff) * f) >> 8,
+                (((a >> 16) & 0xff) * nf + ((b >> 16) & 0xff) * f) >> 8, ((a >> 24) * nf + (b >> 24) * f) >> 8);
+}
+
+void gfx_round_outline_conic(Rect r, int rad, int t, const Color *stops, int n) {
+    if (r.w <= 0 || r.h <= 0 || n <= 0) return;
+    if (rad * 2 > r.w) rad = r.w / 2;
+    if (rad * 2 > r.h) rad = r.h / 2;
+    if (rad < t) rad = t;
+    float cx = (float)r.w / 2.f, cy = (float)r.h / 2.f;
+    for (int j = 0; j < r.h; j++) {
+        int y = r.y + j;
+        if (!in_clip_y(y)) continue;
+        bool crow = j < rad || j >= r.h - rad;
+        float fy = j < rad ? (float)rad - ((float)j + 0.5f) : ((float)j + 0.5f) - (float)(r.h - rad);
+        float ny = ((float)j + 0.5f - cy) / cy;
+        for (int i = 0; i < r.w; i++) {
+            bool ccol = i < rad || i >= r.w - rad;
+            float cov;
+            if (crow && ccol) {
+                float fx = i < rad ? (float)rad - ((float)i + 0.5f) : ((float)i + 0.5f) - (float)(r.w - rad);
+                cov = corner_cov(fx, fy, (float)rad) - corner_cov(fx, fy, (float)(rad - t));
+            } else if (j < t || j >= r.h - t || i < t || i >= r.w - t) cov = 1.f;
+            else {
+                i = crow ? r.w - rad - 1 : r.w - t - 1;
+                continue;
+            }
+            if (cov <= 0.f) continue;
+            float nx = ((float)i + 0.5f - cx) / cx;
+            float turn = (atan2f(-ny, nx) + 3.14159265f) / 6.2831853f;   // 0 at the left, then up and around
+            plot(r.x + i, y, conic_at(stops, n, 1.f - turn), cov);
+        }
+    }
+}
+
 void gfx_circle(int cx, int cy, int radius, Color c) { gfx_round((Rect){cx - radius, cy - radius, radius * 2, radius * 2}, radius, c); }
 
 void gfx_image(const Image *img, Rect dst, int rad, uint8_t alpha) {

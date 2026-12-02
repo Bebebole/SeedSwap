@@ -24,6 +24,10 @@ long lz4_decompress(const uint8_t *src, size_t src_size, uint8_t *dst, size_t ds
 long lz4_compress(const uint8_t *src, size_t src_size, uint8_t *dst, size_t dst_capacity);
 size_t lz4_bound(size_t src_size);
 
+/* ZBIC, Switch 2's zstd variant (NSO flag 0x80), in source/zbic.c. Weak: a build without it refuses such
+ * segments. Returns the number of bytes produced, or -1. */
+long zbic_decompress(const uint8_t *src, size_t src_size, uint8_t *dst, size_t dst_size) __attribute__((weak));
+
 typedef struct NsoImage {
     const uint8_t *file;         /* the NSO file this was loaded from (borrowed) */
     size_t file_size;

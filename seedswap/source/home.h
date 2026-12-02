@@ -2,8 +2,9 @@
 // A game dump installed as a real console title, with its own HOME menu icon. The dump's NCAs go to
 // the SD card through ncm as they are, except the header of an NCA that has a title key (moved into
 // its key area, as a standard-crypto NCA) or the cartridge mark; content lists go to ncm's database
-// and the record to ns. FS's header signature check has to be off (loader --sig-patch), and Loader
-// gets the original header's signature from /ns2jb-modloader/codeinfo/<program>.bin.
+// and the record to ns. FS's header signature check has to be off: kaiHEN's signature patches (klfs.h, level
+// 3), which SeedSwap turns on when it installs a game. Loader gets the original header's signature from
+// code_verification.bin in the game's kaiHEN folder.
 // SeedSwap never installs over a title it did not install; its own installs are listed in
 // SD:/seedswap/home/<app>.ini, which is what home_remove undoes.
 #pragma once
@@ -12,8 +13,8 @@
 
 #include "util.h"
 
-#define HOME_DIR SS_ROOT "/home"
-#define HOME_CODEINFO_DIR "/ns2jb-modloader/codeinfo"
+// HOME_DIR (util.h): SS_ROOT/home
+#define HOME_OLD_CODEINFO_DIR "/ns2jb-modloader/codeinfo"   // where SeedSwap's old loader read them
 #define HOME_MAX_INSTALLS 64
 
 typedef struct {
@@ -38,6 +39,12 @@ bool home_install(const char *base_path, const char *update_path, const char *ke
                   HomeInstall *out, char *err, size_t errn);
 // SeedSwap's own installs (from SD:/seedswap/home), at most max.
 int home_list(HomeInstall *out, int max);
+// Once a run, under a kaiHEN with signature patches: the games an older SeedSwap put on HOME for its loader
+// get their code_verification.bin, and the patches are turned on when SeedSwap has games on HOME.
+void home_adopt(void);
+// Whether SD:/ns2jb-modloader/codeinfo may still be needed: until home_adopt has run (kaiHEN level 3) and made
+// every old HOME entry's code_verification.bin.
+bool home_old_codeinfo_needed(void);
 bool home_is_ours(uint64_t app);
-// Removes one of SeedSwap's installs: record, content lists, NCAs, code info files.
+// Removes one of SeedSwap's installs: record, content lists, NCAs, code verification files.
 bool home_remove(uint64_t app, char *err, size_t errn);

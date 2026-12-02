@@ -1,9 +1,6 @@
-# Builds SeedSwap from seedswap/ with ouncebrew/ounce-devkit (the toolchain image, pinned), then the
-# save and SD files with build.py, and checks every file against SHA256SUMS.txt (the NRO included,
-# so a run proves it is byte for byte the tested build). Then build.exe: build.py with save/, sd/
-# and SHA256SUMS.txt inside (PyInstaller), run once on Windows the way a user runs it. Only
-# seedswap.nro and build.exe are uploaded: the save and the SD files hold downloads that have no
-# licence to redistribute, so build.py / build.exe make them on the user's PC.
+# Builds SeedSwap from seedswap/ with ouncebrew/ounce-devkit (the toolchain image, pinned) and checks it
+# against SHA256SUMS.txt, so a run proves it is byte for byte the tested build. A v* tag makes a release
+# with seedswap.nro.
 name: build
 
 on:
@@ -18,7 +15,6 @@ permissions:
 
 env:
   OUNCE_DEVKIT: 75cea5538b3a57d8f2ecf53354274cf00a365d20   # its install.sh default devkit: 20261115b
-  PYINSTALLER: 6.22.3
 
 jobs:
   build:
@@ -37,12 +33,8 @@ jobs:
           docker run --rm -v "$PWD/seedswap:/work" -w /work ounce-devkit make
           sha256sum seedswap/seedswap.nro
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Build the save and SD files, check every file
-        run: python3 build.py --nro seedswap/seedswap.nro
+      - name: Check it is the tested build
+        run: sha256sum -c SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
@@ -50,46 +42,9 @@ jobs:
           path: seedswap/seedswap.nro
           if-no-files-found: error
 
-  exe:
-    needs: build
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Build build.exe (PyInstaller ${{ env.PYINSTALLER }})
-        run: |
-          python -m pip install --quiet "pyinstaller==$PYINSTALLER"
-          python -m PyInstaller --noconfirm --onefile --name build \
-            --add-data "save;save" --add-data "sd;sd" --add-data "SHA256SUMS.txt;." build.py
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: seedswap-nro
-          path: dist
-
-      - name: Run it as a user does (seedswap.nro beside it, no arguments)
-        run: |
-          cd dist
-          ./build.exe < /dev/null
-          test -f out/seedsow-seedswap-save.zip
-          sha256sum build.exe
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: build-exe
-          path: dist/build.exe
-          if-no-files-found: error
-
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, exe]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -97,20 +52,17 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: seedswap-nro
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-exe
-      - name: GitHub release with seedswap.nro and build.exe
+      - name: GitHub release with seedswap.nro
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A tag with a hyphen (v0.15.0-experimental) is a pre-release and never becomes Latest.
+          # A tag with a hyphen (v1.4.0-experimental) is a pre-release and never becomes Latest.
           extra=() note=""
           case "$GITHUB_REF_NAME" in *-*) extra=(--prerelease --latest=false)
             note="Experimental: a test build, not yet run on a console. The latest release is the stable one. " ;; esac
-          # A tag moved to a newer commit: replace the files of its existing release, keep its notes.
+          # A tag moved to a newer commit: replace the file of its existing release, keep its notes.
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" seedswap.nro build.exe --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$GITHUB_REF_NAME" seedswap.nro --clobber --repo "$GITHUB_REPOSITORY"
             exit 0
           fi
-          gh release create "$GITHUB_REF_NAME" seedswap.nro build.exe "${extra[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "${note}Put build.exe and seedswap.nro in one folder and run build.exe (Windows). It makes the SD card files and the Seedsow save. Without Windows: python3 build.py --nro seedswap.nro. Steps: INSTALL.md."
+          gh release create "$GITHUB_REF_NAME" seedswap.nro "${extra[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "${note}Copy seedswap.nro to SD:/switch/seedswap.nro. Steps: INSTALL.md."

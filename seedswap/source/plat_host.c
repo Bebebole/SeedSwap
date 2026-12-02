@@ -17,9 +17,13 @@
 //                   SEEDSWAP_HOME_FAIL=<call name> makes that call fail (home_placeholder_write, ...)
 #define _GNU_SOURCE
 #include "platform.h"
+#include "sigcmd.h"
+#include "util.h"
 #include "vfs_raw.h"
 
 #include <dirent.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -88,6 +92,58 @@ uint64_t plat_buttons_down(void) { return g_down; }
 uint64_t plat_buttons_held(void) { return 0; }
 uint64_t plat_ms(void) { return g_frames * 16; }
 void plat_sleep_ms(int ms) { (void)ms; }
+
+struct PlatThread {
+    pthread_t t;
+    void (*fn)(void *);
+    void *arg;
+};
+struct PlatSem { sem_t s; };
+
+static void *thread_entry(void *p) {
+    PlatThread *t = p;
+    t->fn(t->arg);
+    return NULL;
+}
+
+// SEEDSWAP_NO_THREAD=1: as if no thread could be started (the copy then writes in the caller's thread)
+PlatThread *plat_thread_start(void (*fn)(void *), void *arg) {
+    const char *no = getenv("SEEDSWAP_NO_THREAD");
+    if (no && *no == '1') return NULL;
+    PlatThread *t = calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    t->fn = fn;
+    t->arg = arg;
+    if (pthread_create(&t->t, NULL, thread_entry, t) != 0) {
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+void plat_thread_join(PlatThread *t) {
+    if (!t) return;
+    pthread_join(t->t, NULL);
+    free(t);
+}
+
+PlatSem *plat_sem_new(int count) {
+    PlatSem *s = malloc(sizeof(*s));
+    if (s && sem_init(&s->s, 0, (unsigned)count) != 0) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+void plat_sem_wait(PlatSem *s) {
+    while (sem_wait(&s->s) != 0 && errno == EINTR) {}
+}
+void plat_sem_post(PlatSem *s) { sem_post(&s->s); }
+void plat_sem_free(PlatSem *s) {
+    if (!s) return;
+    sem_destroy(&s->s);
+    free(s);
+}
 void plat_keep_awake(bool on) { (void)on; }
 // SEEDSWAP_STOP_PATCHER set: B is "pressed" during every long job that can be stopped.
 bool plat_poll_stop(void) { return getenv("SEEDSWAP_STOP_PATCHER") != NULL; }
@@ -504,6 +560,86 @@ bool user_name(const Uid *uid, char *out, size_t n) {
     size_t k = strcspn(p, ",");
     snprintf(out, n, "%.*s", (int)k, p);
     return true;
+}
+
+int plat_layeredfs(void) {
+    const char *k = getenv("SEEDSWAP_KLFS");
+    return k ? (atoi(k) > 3 ? 3 : atoi(k) < 0 ? 0 : atoi(k)) : -1;
+}
+
+#define SIGNATURE_SETTING "/kaihen/layeredfs/signature_patches.txt"
+
+// SEEDSWAP_SIG: hen, plugin, plugin-nofs, plugin-oldhen, plugin-outdated or none; unset, hen at level 3 (as
+// before the plugin) and none below
+SigSource plat_signature_source(void) {
+    const char *s = getenv("SEEDSWAP_SIG");
+    if (!s) return plat_layeredfs() >= 3 ? SIGSRC_HEN : SIGSRC_NONE;
+    if (!strcmp(s, "hen")) return SIGSRC_HEN;
+    if (!strcmp(s, "plugin")) return SIGSRC_PLUGIN;
+    if (!strcmp(s, "plugin-nofs")) return SIGSRC_PLUGIN_NO_FS;
+    if (!strcmp(s, "plugin-oldhen")) return SIGSRC_PLUGIN_OLD_HEN;
+    if (!strcmp(s, "plugin-outdated")) return SIGSRC_PLUGIN_OUTDATED;
+    return SIGSRC_NONE;
+}
+
+int plat_hen_protocol(void) {
+    const char *p = getenv("SEEDSWAP_HEN_PROTOCOL");
+    return p ? atoi(p) : 14;
+}
+
+// HEN's choice or the plugin's, in their files on the card
+static const char *signature_setting(void) {
+    return plat_signature_source() == SIGSRC_HEN ? SIGNATURE_SETTING : SIGCMD_SETTING;
+}
+
+int plat_signature_patches(void) {
+    SigSource src = plat_signature_source();
+    if (src != SIGSRC_HEN && src != SIGSRC_PLUGIN) return -1;
+    char *t = read_text(VFS_SD, signature_setting(), 16);
+    int on = t && !strncmp(t, "on", 2);
+    free(t);
+    return on;
+}
+
+int plat_signature_patches_set(bool on) {
+    SigSource src = plat_signature_source();
+    if (src == SIGSRC_NONE) return 0xf601;
+    const char *path = signature_setting();
+    mkdirs(VFS_SD, src == SIGSRC_HEN ? "/kaihen/layeredfs" : "/kaihen/config");
+    return write_text(VFS_SD, path, on ? "on\n" : "off\n") ? 0 : 0xf602;
+}
+
+// a stand-in for the plugin: the PC build carries none
+int plat_signature_plugin_install(void) {
+    static const char stand_in[] = "seedswap-sig (PC preview)\n";
+    char *t = read_text(VFS_SD, SIGCMD_PLUGIN_FILE, 64);
+    bool same = t && !strcmp(t, stand_in);
+    free(t);
+    if (same) return 0;
+    mkdirs(VFS_SD, "/kaihen/plugins");
+    return write_text(VFS_SD, SIGCMD_PLUGIN_FILE, stand_in) ? 1 : -1;
+}
+
+int plat_read_program_policy(uint64_t program, uint8_t **npdm, size_t *n, uint8_t info[0x1a4]) {
+    const char *root = getenv("SEEDSWAP_PROGRAMS");
+    char p[600];
+    *npdm = NULL;
+    *n = 0;
+    if (!root) return -1;
+    snprintf(p, sizeof(p), "%s/%016llx/codeinfo.bin", root, (unsigned long long)program);
+    FILE *f = fopen(p, "rb");
+    bool ok = f && fread(info, 1, 0x1a4, f) == 0x1a4;
+    if (f) fclose(f);
+    if (!ok) return -1;
+    snprintf(p, sizeof(p), "%s/%016llx/main.npdm", root, (unsigned long long)program);
+    f = fopen(p, "rb");
+    uint8_t *d = f ? malloc(0x10000) : NULL;
+    size_t got = d ? fread(d, 1, 0x10000, f) : 0;
+    if (f) fclose(f);
+    if (!got) { free(d); return -1; }
+    *npdm = d;
+    *n = got;
+    return 0;
 }
 
 int apps_list(AppEntry *out, int max) {

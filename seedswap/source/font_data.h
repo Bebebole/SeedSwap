@@ -12,6 +12,7 @@ enum {
     FONT_BODY_BOLD,
     FONT_TITLE,
     FONT_HERO,
+    FONT_HEAD,
     FONT_COUNT
 };
 

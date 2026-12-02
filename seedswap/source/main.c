@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// SeedSwap for kaiHEN: turns your own game dumps into games the on-console
-// modloader runs in place of Seedsow Lullaby, one save per game.
+// SeedSwap for kaiHEN: turns your own game dumps into games that kaiHEN's
+// LayeredFS runs in place of a host game (Seedsow Lullaby or another installed
+// game), one save per game.
 //
-// The Seedsow launcher's B button installs this file from the exploit save
-// to SD:/switch/seedswap.nro. Saves are only ever written for the play user;
-// the users the loader protects (and the others in users.h) are refused in
-// users.c and again in the platform layer.
+// Saves are only ever written for the play user; the users in users.h are
+// refused in users.c and again in the platform layer.
 #include "compat_game.h"
 #include "gfx.h"
 #include "platform.h"
@@ -14,7 +13,9 @@
 
 int main(void) {
     if (!plat_init()) return 1;
+    ss_paths_init();
     app_log("SeedSwap %s started", SEEDSWAP_VERSION);
+    app_log("files in SD:%s, config.ini and log.txt in SD:%s", SS_ROOT, SS_CONFIG);
     // Nintendo's patcher: copied from the system once, so the patch features work without a PC
     char err[200];
     compat_ensure_patcher(true, err, sizeof(err));

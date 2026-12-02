@@ -48,6 +48,14 @@ bool host_npdm_valid(const uint8_t *npdm, size_t n);
 // process fields. *out is malloc'd (host_size bytes).
 bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size_t game_size, uint8_t **out, char *err,
                 size_t errn);
+typedef struct {
+    const char *name;
+    const uint8_t *data;
+    size_t size;
+} StagePfsFile;
+// Sorts the files by name and writes the header of a PFS0 that holds them back to back (out NULL: nothing
+// written). Returns the header's size.
+size_t stage_pfs0_header(StagePfsFile *f, int n, uint8_t *out);
 // The ExeFS image: the modules and main.npdm sorted by name, padded with zeros to stage_image_size(unpadded):
 // 32 MiB, or for larger code its size rounded to 1 MiB plus STAGE_EXEFS_ROOM.
 size_t stage_image_size(size_t unpadded);
@@ -63,6 +71,16 @@ typedef struct {
 // host_name: for the sentences ("Seedsow Lullaby").
 int stage_policy(const uint8_t *game, size_t game_size, const uint8_t *host, size_t host_size, int device_save,
                  const char *host_name, PolicyLine *out, int max);
+// Loader starts a program only when every kernel capability in its ACI0 passes against its ACID (as Atmosphère's
+// ldr_capabilities.cpp TestCapability): the program type and kernel version equal, the handle table no larger, the
+// debug flags a subset. A game given another program's ACID (Add to HOME: a Switch 2 host's signature) takes those
+// four from that ACID; they say what the game was built for, not what it does (else 2009-0114 for the kernel
+// version, Ocarina of Time with Pokopia's). Changes the NPDM in place; returns how many words changed (note says
+// which), or -1 when its layout can't be read.
+int npdm_fit_acid(uint8_t *npdm, size_t n, char *note, size_t noten);
+// The save-data owner IDs in the ACI0's file-system access header: whose saves the program may open besides its
+// own (a demo's, for a bonus). Returns how many (at most max are stored), or -1 when the NPDM can't be read.
+int npdm_save_owners(const uint8_t *npdm, size_t n, uint64_t *out, int max);
 
 typedef struct {
     uint64_t size;             // romfs.bin
@@ -73,10 +91,17 @@ typedef struct {
     uint64_t restarts;         // times a compressed dump was read again from its start
     bool packed;               // the game data was stored packed (the compression layer) and was unpacked
     uint64_t packed_size;      // its stored size then
+    bool sha_known;            // sha256 is the whole file's (false: the pieces did not come in order)
+    uint64_t ms;               // how long reading, checking and writing took
+    uint64_t card_checked;     // bytes read back from the card to check it
+    uint64_t wait_ms;          // time the copy waited for the card (the card was the slower side)
+    bool threaded;             // written behind by a second thread
 } RomfsResult;
 
-// Writes the RomFS of base (patched by `patch` when not NULL) to path on the SD card, then reads it
-// back and checks every block. On failure (or when cb says stop) the file is deleted.
+// Writes the RomFS of base (patched by `patch` when not NULL) to path on the SD card. Every block is checked
+// against the hash tree in memory before it is written; then the blocks no single piece covered, one block in
+// every 64 MiB and the last are read back from the card and checked again. On failure (or when cb says stop) the
+// file is deleted.
 bool stage_romfs(Nca *base, Nca *patch, const char *path, ProgressFn cb, RomfsResult *out, char *err, size_t errn);
 // The size romfs.bin will have, without reading the data (for the free-space check). For packed game data
 // (stage_romfs_packed) it is the stored size: the unpacked size is only known once the data is read.

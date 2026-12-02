@@ -2,7 +2,7 @@
 // Add-on content (DLC) for a game in the SeedSwap library, on the console: the same result as the
 // PC's prepare_game.py + push_prepared.py (DLC.md section 0), from the user's DLC .nsp on the SD card.
 //
-// Adding: the dump is read and checked (aoc: belongs to the game, common ticket, game version new
+// Adding: the dump is read and checked (aoc: belongs to the game, common ticket or title.keys, game version new
 // enough), the game's code images get the new sdk bodies (exefs.nsp and, when kept, the image
 // without Nintendo's patches), each written beside the old one and read back; then the DLC's RomFS
 // image is appended to romfs.bin and 72 header bytes are rewritten, both read back; only then are

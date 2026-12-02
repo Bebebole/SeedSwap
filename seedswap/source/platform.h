@@ -31,6 +31,16 @@ void plat_keep_awake(bool on);      // no auto-sleep while a long job (a convers
 bool plat_poll_stop(void);
 bool plat_now(char *out, size_t n, bool compact);  // local time "2026-11-20 18:40" / "20261120T184000"
 
+// ---- a second thread (the copy's writer, wb.c) and the semaphores it waits on
+typedef struct PlatThread PlatThread;
+typedef struct PlatSem PlatSem;
+PlatThread *plat_thread_start(void (*fn)(void *), void *arg);   // NULL: no thread could be started
+void plat_thread_join(PlatThread *t);                              // waits for fn to return, frees t
+PlatSem *plat_sem_new(int count);                                  // NULL: no memory
+void plat_sem_wait(PlatSem *s);
+void plat_sem_post(PlatSem *s);
+void plat_sem_free(PlatSem *s);
+
 enum {
     BTN_A = 1 << 0, BTN_B = 1 << 1, BTN_X = 1 << 2, BTN_Y = 1 << 3,
     BTN_L = 1 << 4, BTN_R = 1 << 5, BTN_ZL = 1 << 6, BTN_ZR = 1 << 7,
@@ -103,6 +113,44 @@ bool user_name(const Uid *uid, char *out, size_t n);  // profile nickname, false
 // above 0 = another (Switch 2), -1 = not known (the PC preview: SEEDSWAP_SWITCH2 lists Switch 2 IDs).
 typedef struct { uint64_t id; char name[64]; int platform; } AppEntry;
 int apps_list(AppEntry *out, int max);
+
+// kaiHEN's own LayeredFS (klfs.h), asked of HEN: 3 = on this boot, with romfs.bin in parts, romfs.replace and
+// exefs/main.npdm (20261201 and newer, or the HEN of ouncebrew/kaihen#34), 2 = on, Switch 1 games too
+// (20261128.1), 1 = on, 04 IDs only (20261128), 0 = off or failed, -1 = this kaiHEN has none (before
+// 20261128). The PC preview reads SEEDSWAP_KLFS.
+int plat_layeredfs(void);
+// Where signature patches come from this boot (Add to HOME needs them): kaiHEN itself (the HEN of
+// ouncebrew/kaihen#34, its commands 27 and 28), or SeedSwap's plugin (plugin/, SD:/kaihen/plugins/
+// seedswap-sig.nso), which patches FS once it has FS's process: from HEN on kaiHEN 20261201.1 and newer, or
+// from the Seedsow launcher on 20261201. PLUGIN_OLD_HEN: the plugin runs but this kaiHEN is too old to give
+// it FS's process. PLUGIN_OUTDATED: an older build of the plugin runs (before SIGCMD_VERSION 3 its patch for
+// Loader doesn't let games start). The PC preview reads SEEDSWAP_SIG: hen, plugin, plugin-nofs, plugin-oldhen,
+// plugin-outdated or none; unset, hen at level 3 and none below.
+typedef enum {
+    SIGSRC_NONE,
+    SIGSRC_HEN,
+    SIGSRC_PLUGIN,
+    SIGSRC_PLUGIN_NO_FS,
+    SIGSRC_PLUGIN_OLD_HEN,
+    SIGSRC_PLUGIN_OUTDATED,
+} SigSource;
+SigSource plat_signature_source(void);
+// HEN's protocol version (14 from kaiHEN 20261201.1: HEN gives plugins FS's process), -1 when HEN doesn't
+// answer. The PC preview reads SEEDSWAP_HEN_PROTOCOL; unset, 14.
+int plat_hen_protocol(void);
+// Signature patches: 1 = on, 0 = off, -1 = none this boot (or the plugin has no FS process yet). Setting them
+// changes FS at once and the choice is kept for later starts (by HEN, or by the plugin in SD:/kaihen/config/
+// seedswap-sig.txt); 0 = done, else the result. The PC preview keeps the choice in the card's
+// /kaihen/layeredfs/signature_patches.txt, or the plugin's file.
+int plat_signature_patches(void);
+int plat_signature_patches_set(bool on);
+// Puts SeedSwap's plugin on the SD card when it is missing or another build; kaiHEN starts it at its next
+// start. 1 = written, 0 = already there, -1 = failed.
+int plat_signature_plugin_install(void);
+// An installed game's own main.npdm and code verification data, read from the console the way Loader gets
+// them (nothing of the game runs). 0 = *npdm holds *n bytes (caller frees) and info its 0x1a4 bytes; -1 = the
+// console didn't give them. The PC preview reads <SEEDSWAP_PROGRAMS>/<id>/main.npdm and codeinfo.bin.
+int plat_read_program_policy(uint64_t program, uint8_t **npdm, size_t *n, uint8_t info[0x1a4]);
 
 // The `main` file of system program 0400000000000052 (cmptldr, Nintendo's compatibility patcher),
 // read from the console's own system the way Loader reads it to start the program. Read-only.

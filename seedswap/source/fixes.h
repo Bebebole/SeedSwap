@@ -9,7 +9,7 @@
 
 #include "compat/nsofile.h"
 
-#define FIX_MAX_CHANGES 8
+#define FIX_MAX_CHANGES 16
 
 typedef struct {
     char module[16];
@@ -29,6 +29,7 @@ typedef struct {
     char build[33];              // main's build ID (first 16 bytes, hex)
     char build_note[160];        // what is known about this build ("" = not seen before)
     char note[200];
+    bool any_game;               // a fix for every game that has the code it looks for, not for one title
 } FixRecord;
 
 typedef struct {
@@ -37,9 +38,16 @@ typedef struct {
 } FixModule;
 
 // Applies every fix for the program to the modules (main, sdk, and the others for symbol lookups).
-// Returns the number of records written to out (fixes known for the program, applied or not).
-// A module a fix changed is marked in *changed (bit i = modules[i]).
-int fixes_apply(uint64_t program_id, FixModule *modules, int count, FixRecord *out, int max, unsigned *changed);
+// other_saves: the owners of other games' saves the game's own NPDM lets it open (a demo's), which a host's
+// permissions don't (convert.c reads them with npdm_save_owners); with any, the fix for checks of such saves is
+// tried too. Returns the number of records written to out (fixes known for the program, applied or not; a fix
+// for every game only when it found its code). A module a fix changed is marked in *changed (bit i = modules[i]).
+int fixes_apply(uint64_t program_id, const uint64_t *other_saves, int nother, FixModule *modules, int count,
+                FixRecord *out, int max, unsigned *changed);
+// nn::fs::IsSaveDataExisting for another game's save (the overloads that take an ApplicationId)
+#define FIX_SAVE_EXISTING "_ZN2nn2fs18IsSaveDataExistingE"
+// Whether main calls one of them (for the warning when the fix can't be placed).
+bool fixes_checks_other_saves(const NsoImage *main);
 // Where a module defines a symbol (its offset), -1 when it does not (compat_words.c).
 long long fixes_defined(const NsoImage *nso, const char *name);
 // Whether main imports a symbol (for the permission sentences).

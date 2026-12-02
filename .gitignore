@@ -1,5 +1,3 @@
-out/
-cache/
 __pycache__/
 seedswap/build/
 seedswap/seedswap.nro

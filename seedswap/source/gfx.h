@@ -23,6 +23,8 @@ void gfx_clear_gradient(Color top, Color bottom);
 void gfx_fill(Rect r, Color c);
 void gfx_round(Rect r, int radius, Color c);
 void gfx_round_outline(Rect r, int radius, int thickness, Color c);
+// an outline whose colour goes around it: n evenly spaced stops, the first at the left edge, then clockwise
+void gfx_round_outline_conic(Rect r, int radius, int thickness, const Color *stops, int n);
 void gfx_circle(int cx, int cy, int radius, Color c);
 void gfx_image(const Image *img, Rect dst, int radius, uint8_t alpha);
 

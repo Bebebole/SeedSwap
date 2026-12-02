@@ -25,7 +25,8 @@ void aes128_ctr(const Aes128 *ctx, const uint8_t counter[16], size_t skip, const
 void aes128_xts_decrypt(const uint8_t key[32], uint64_t first_sector, const uint8_t *in, uint8_t *out, size_t n);
 void aes128_xts_encrypt(const uint8_t key[32], uint64_t first_sector, const uint8_t *in, uint8_t *out, size_t n);
 
-// One key from the text of a prod.keys file ("name = hex"). False when it is missing or not len bytes.
+// One key from the text of a prod.keys file ("name = hex"; a title.keys line is "rights ID = title key"). False
+// when it is missing or not len bytes.
 bool keys_get(const char *text, const char *name, uint8_t *out, size_t len);
 
 // ---- bulk work (whole games): the console's AES and SHA instructions through libnx; in the PC

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Reads add-on content (DLC) from the user's own .nsp dump: the content list, the ticket, and the
-// DLC's RomFS image, decrypted and checked block by block against the dump's own hash tree.
+// DLC's RomFS image, decrypted and checked block by block against the dump's own hash tree. (A .nup file
+// dump of add-on content is read by dlc_game.c through nup.h and described with the same struct.)
 // Plain C with no platform calls (the file is read through a callback), so the PC tests run it too.
 #pragma once
 #include <stdbool.h>
@@ -29,6 +30,7 @@ typedef struct {
     DlcStream *stream;
     char data_nca[40];
     bool is_signed;               // both NCA headers carry Nintendo's signature (dumpcheck.h)
+    bool from_nup;                // a .nup file dump (dlc_game.c): never signed, its files checked against its list
 } DlcPackage;
 
 // Returns true and fills out, or false with a plain sentence in err (the dump cannot be used, and why).

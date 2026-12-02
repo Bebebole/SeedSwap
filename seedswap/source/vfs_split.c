@@ -47,8 +47,18 @@ static int64_t fat32_max(void) {
 static bool dump_name(const char *path) {
     const char *dot = strrchr(path, '.'), *slash = strrchr(path, '/');
     if (!dot || (slash && dot < slash)) return false;
-    return !strcasecmp(dot, ".nsp") || !strcasecmp(dot, ".nsz") || !strcasecmp(dot, ".xci") || !strcasecmp(dot, ".xcz");
+    return !strcasecmp(dot, ".nsp") || !strcasecmp(dot, ".nsz") || !strcasecmp(dot, ".xci") || !strcasecmp(dot, ".xcz") ||
+           !strcasecmp(dot, ".nup");
 }
+
+// A game's romfs.bin too big for the card is a folder of parts (romfs.bin/00, 01, ...), the layout kaiHEN's
+// LayeredFS reads; dumps copied to the card as folders are the same. Anything else is kept as name.00, name.01.
+static bool parts_folder_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return dump_name(path) || !strcmp(slash ? slash + 1 : path, "romfs.bin");
+}
+
+static int parts_kind(const char *path) { return parts_folder_name(path) ? K_DIR : K_SIB; }
 
 static void part_name(int kind, const char *path, int i, char *out, size_t n) {
     if (kind == K_DIR) snprintf(out, n, "%s/%02d", path, i);
@@ -73,7 +83,7 @@ static int lookup(VfsRoot r, const char *path, int *kind, int *n, int64_t *sizes
             if (sizes) sizes[0] = size;
             return 0;
         }
-        if (!dump_name(path)) return 1;
+        if (!parts_folder_name(path)) return 1;
         *kind = K_DIR;
     } else {
         *kind = K_SIB;
@@ -128,7 +138,7 @@ int vfs_list(VfsRoot r, const char *dir, VfsEntry **out, int *count) {
     for (int i = 0; i < n; i++) {
         size_t bl;
         int num;
-        if (e[i].is_dir && dump_name(e[i].name)) {
+        if (e[i].is_dir && parts_folder_name(e[i].name)) {
             char p[1024];
             int kind, parts;
             int64_t sizes[SPLIT_MAX];
@@ -246,19 +256,32 @@ int vfs_write(VfsFile *f, int64_t off, const void *buf, size_t n) {
         if (pvfs_write(f->p[0], off, buf, n) == 0) return 0;
         int64_t size = pvfs_size(f->p[0]);
         if (f->r != VFS_SD || !f->write || off + (int64_t)n <= fat32_max() || size < 0 || off > size) return -1;
-        char p[1024];
-        part_name(K_SIB, f->path, 0, p, sizeof(p));
+        char p[1024], aside[1024];
+        const int kind = parts_kind(f->path);
+        part_name(kind, f->path, 0, p, sizeof(p));
+        snprintf(aside, sizeof(aside), "%s.whole", f->path);
         pvfs_flush(f->p[0]);
         pvfs_close(f->p[0]);
         delete_parts(f->r, f->path);
-        if (pvfs_rename(f->r, f->path, p) != 0 || !(f->p[0] = pvfs_open(f->r, p, true))) {
+        bool moved = kind == K_SIB ? pvfs_rename(f->r, f->path, p) == 0
+                                   : pvfs_rename(f->r, f->path, aside) == 0 && vfs_mkdir(f->r, f->path) == 0 &&
+                                         pvfs_rename(f->r, aside, p) == 0;
+        if (!moved || !(f->p[0] = pvfs_open(f->r, p, true))) {
             lerr("%s grew past 4 GB and could not be kept in parts (%s)", f->path, pvfs_last_error());
-            if (!raw_file(f->r, f->path, NULL)) pvfs_rename(f->r, p, f->path);
+            if (!raw_file(f->r, f->path, NULL)) {
+                if (kind == K_SIB) {
+                    pvfs_rename(f->r, p, f->path);
+                } else {
+                    if (raw_file(f->r, p, NULL)) pvfs_rename(f->r, p, aside);
+                    pvfs_rmtree(f->r, f->path);
+                    pvfs_rename(f->r, aside, f->path);
+                }
+            }
             f->p[0] = pvfs_open(f->r, f->path, true);
             if (!f->p[0]) f->n = 0;
             return -1;
         }
-        f->kind = K_SIB;
+        f->kind = kind;
         f->start[0] = 0;
         f->start[1] = size;
         app_log("%s: past 4 GB, now kept in parts", f->path);
@@ -335,13 +358,19 @@ int vfs_create(VfsRoot r, const char *path, int64_t size) {
     const int64_t part = vfs_part_size();
     int parts = (int)((size + part - 1) / part);
     if (parts > SPLIT_MAX) { lerr("create %s: %lld bytes need more than %d parts", path, (long long)size, SPLIT_MAX); return -1; }
+    const int kind = parts_kind(path);
+    if (kind == K_DIR && vfs_mkdir(r, path) != 0) {
+        lerr("create %s (as one file: %s; in parts: %s)", path, first, pvfs_last_error());
+        return -1;
+    }
     for (int i = 0; i < parts; i++) {
         char p[1024];
-        part_name(K_SIB, path, i, p, sizeof(p));
+        part_name(kind, path, i, p, sizeof(p));
         int64_t s = i == parts - 1 ? size - (int64_t)i * part : part;
         if (pvfs_create(r, p, s) != 0) {
             lerr("create %s (as one file: %s; in parts: %s)", path, first, pvfs_last_error());
-            delete_parts(r, path);
+            if (kind == K_DIR) pvfs_rmtree(r, path);
+            else delete_parts(r, path);
             return -1;
         }
     }
@@ -371,27 +400,32 @@ int vfs_rename(VfsRoot r, const char *from, const char *to) {
     int kind, n;
     int t = lookup(r, from, &kind, &n, NULL);
     if (t < 0) { lerr("rename: %s missing", from); return -1; }
-    if (t == 1 || kind != K_SIB) {
+    // the parts keep their layout unless the new name asks for the other one (romfs.bin.part -> romfs.bin)
+    const int to_kind = parts_kind(to);
+    if (t == 1 || kind == K_PLAIN || (kind == K_DIR && to_kind == K_DIR)) {
         if (t == 0 && vfs_stat(r, to, NULL, NULL) == 0) { lerr("rename target exists: %s", to); return -1; }
         return pvfs_rename(r, from, to);
     }
     if (vfs_stat(r, to, NULL, NULL) == 0) { lerr("rename target exists: %s", to); return -1; }
     delete_parts(r, to);
+    if (to_kind == K_DIR && vfs_mkdir(r, to) != 0) { lerr("rename %s: %s", from, pvfs_last_error()); return -1; }
     for (int i = 0; i < n; i++) {
         char a[1024], b[1024];
-        part_name(K_SIB, from, i, a, sizeof(a));
-        part_name(K_SIB, to, i, b, sizeof(b));
+        part_name(kind, from, i, a, sizeof(a));
+        part_name(to_kind, to, i, b, sizeof(b));
         if (pvfs_rename(r, a, b) != 0) {
             char e[200];
             snprintf(e, sizeof(e), "%s", pvfs_last_error());
             for (int k = 0; k < i; k++) {
-                part_name(K_SIB, from, k, a, sizeof(a));
-                part_name(K_SIB, to, k, b, sizeof(b));
+                part_name(kind, from, k, a, sizeof(a));
+                part_name(to_kind, to, k, b, sizeof(b));
                 pvfs_rename(r, b, a);
             }
+            if (to_kind == K_DIR) pvfs_rmtree(r, to);
             lerr("rename %s part %d: %s", from, i, e);
             return -1;
         }
     }
+    if (kind == K_DIR) pvfs_rmtree(r, from);
     return 0;
 }

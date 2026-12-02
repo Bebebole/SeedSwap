@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // The user's game dumps, read on the console: .nsp and .nsz (PFS0), .xci and .xcz (cartridge images,
 // their "secure" partition). Lists the NCAs and tickets, reads the content lists (.cnmt), opens NCAs
-// (header with header_key, section key from the ticket or the key area) and reads their sections
+// (header with header_key, section key from the ticket, title.keys or the key area) and reads their sections
 // decrypted, also from compressed NCAs (.ncz). The port of the PC's dumps.py and the staging code's
 // readers. Plain C with a read callback, so the PC tests run the same code.
 #pragma once
@@ -71,7 +71,7 @@ typedef struct Pkg {
     int ticket_count;
     PkgMeta metas[PKG_MAX_METAS];
     int meta_count;
-    char *keys;                // prod.keys text (owned copy)
+    char *keys;                // prod.keys text, title.keys lines after it (owned copy)
     uint8_t header_key[32];
     bool have_header_key;
 } Pkg;
@@ -126,6 +126,10 @@ bool nca_section_read(Nca *n, const NcaSection *s, uint64_t off, void *buf, size
 
 // A root file of a small RomFS image in memory (the data level), or NULL.
 const uint8_t *pkg_romfs_file(const uint8_t *img, size_t size, const char *name, size_t *len);
+// control.nacp (0x4000 bytes) whose names a repacker made from a folder name ("DonkeyKongBananza", no publisher)
+bool pkg_name_made_up(const uint8_t *nacp);
+// that name with spaces between its words, NUL-terminated in out
+void pkg_name_words(const char *in, size_t len, char *out, size_t cap);
 
 // ---- programs, name and icon
 typedef struct {
@@ -145,6 +149,9 @@ typedef struct {
     uint64_t save_user, save_user_journal, save_device, save_device_journal;
     // what the game may extend its saves to while it runs (0 = it doesn't)
     uint64_t save_user_max, save_user_journal_max, save_device_max, save_device_journal_max;
+    // the cache storage the system makes for the game at start (nn::fs::MountCacheStorage); a host's own
+    // control data decides that for a hosted game, so a game that needs it may find none
+    uint64_t cache_storage, cache_storage_journal;
 } PkgControl;
 
 // The name, version, icon and save sizes of a program: from the update when given, else the base.

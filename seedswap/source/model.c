@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "model.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "compat_words.h"
+#include "home.h"
 #include "stage.h"
 #include "users.h"
 
 static bool compat_paths(const Library *L, const Game *g, char *exefs, size_t en, char *gdir, size_t gn);
-static bool fit_host(Library *L, int host, const char *game_id, const char *exefs, ProgressFn cb, char *err, size_t errn);
 
 bool uid_protected(const Uid *u) { return users_protected(u); }
 
@@ -30,7 +32,7 @@ static void load_icon(Game *g, const char *dir) {
 }
 
 static void slot_path(const Library *L, const char *id, char *out, size_t n) {
-    snprintf(out, n, SS_ROOT "/saves/%s/%s", id, L->play_user_hex);
+    snprintf(out, n, "%s/%s/%s", SAVES_DIR, id, L->play_user_hex);
 }
 
 static void load_slot(Library *L, Game *g) {
@@ -88,7 +90,7 @@ static void load_backups(Library *L) {
     L->backup_count = 0;
     VfsEntry *e;
     int n;
-    if (vfs_list(VFS_SD, SS_ROOT "/backups", &e, &n) != 0) return;
+    if (vfs_list(VFS_SD, BACKUPS_DIR, &e, &n) != 0) return;
     for (int i = 0; i < n && L->backup_count < MAX_BACKUPS; i++) {
         if (!e[i].is_dir) continue;
         Backup *b = &L->backups[L->backup_count++];
@@ -101,68 +103,11 @@ static void load_backups(Library *L) {
             snprintf(b->when, sizeof(b->when), "%.4s-%.2s-%.2s %.2s:%.2s", stamp, stamp + 4, stamp + 6, stamp + 9, stamp + 11);
         else snprintf(b->when, sizeof(b->when), "%s", stamp);
         char p[256];
-        snprintf(p, sizeof(p), SS_ROOT "/backups/%s", e[i].name);
+        snprintf(p, sizeof(p), "%s/%s", BACKUPS_DIR, e[i].name);
         tree_stats(VFS_SD, p, &b->st);
     }
     free(e);
     qsort(L->backups, (size_t)L->backup_count, sizeof(Backup), cmp_backups);
-}
-
-// Which loader is in memory now? The launcher's A run (s2_ml.lua) appends to seedsow_run.log; the
-// last successful run names its report file, which the resident loader keeps open exclusively until
-// reboot. Report present but not openable = that run's loader is in memory now.
-static const char *rfind(const char *hay, const char *end, const char *needle) {
-    const char *last = NULL;
-    for (const char *p = hay; (p = strstr(p, needle)) && p < end; p++) last = p;
-    return last;
-}
-
-static void load_loader_state(Library *L) {
-    L->loader = LOADER_OFF;
-    L->loader_guard = false;
-    L->loader_guard_user[0] = L->loader_report[0] = 0;
-    L->boot_log = 0;
-    char *log = read_text(VFS_SD, "/kaihen/seedsow_run.log", 4 * 1024 * 1024);
-    if (!log) return;
-    const char *end = log + strlen(log);
-    // each run starts with a line beginning "=== " (the launcher's "=== Seedsow Semi-Untethered ...");
-    // SeedSwap's PC command (ns2jb route) writes "=== SeedSwap PC boot ..."
-    for (const char *line = log; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : NULL)
-        if (!strncmp(line, "=== ", 4)) L->boot_log = strncmp(line, "=== SeedSwap PC boot", 20) ? 1 : 2;
-    const char *m3 = rfind(log, end, "milestone 3: modloader resident");
-    const char *start = m3 ? rfind(log, m3, "ML: image ") : NULL;
-    const char *rep = m3 ? strstr(m3, "loader report: ") : NULL;
-    if (m3 && rep) {
-        rep += strlen("loader report: ");
-        size_t n = strcspn(rep, "\r\n");
-        if (n < sizeof(L->loader_report)) {
-            memcpy(L->loader_report, rep, n);
-            L->loader_report[n] = 0;
-        }
-    }
-    bool live = start && rfind(start, m3, "live SD sizes:");
-    const char *g = start ? rfind(start, m3, "save guard: account saves") : NULL;
-    const char *ge = g ? strstr(g, "every user except ") : NULL;
-    const char *ts = start ? strstr(start, ": titles ") : NULL;
-    L->loader_titles[0] = L->loader_guard_program[0] = 0;
-    if (ts && ts < m3) {
-        ts += strlen(": titles ");
-        size_t n = strcspn(ts, ";\r\n");
-        snprintf(L->loader_titles, sizeof(L->loader_titles), "%.*s", (int)n, ts);
-    }
-    const char *gp = g ? strstr(g, "of program ") : NULL;
-    if (gp && gp < m3) snprintf(L->loader_guard_program, sizeof(L->loader_guard_program), "%.16s", gp + strlen("of program "));
-    if (ge && ge < m3) {
-        L->loader_guard = true;
-        snprintf(L->loader_guard_user, sizeof(L->loader_guard_user), "%.32s", ge + strlen("every user except "));
-    }
-    free(log);
-    if (!L->loader_report[0]) return;
-    bool dir = false;
-    if (vfs_stat(VFS_SD, L->loader_report, &dir, NULL) != 0 || dir) return;
-    VfsFile *f = vfs_open(VFS_SD, L->loader_report, false);
-    if (f) { vfs_close(f); return; }  // readable: that loader is gone (rebooted since)
-    L->loader = live ? LOADER_LIVE : LOADER_FIXED;
 }
 
 static void builtin_id(const Host *h, char *out, size_t n) {
@@ -172,7 +117,7 @@ static void builtin_id(const Host *h, char *out, size_t n) {
 
 // state.ini: host=<the host shown>, active=<Seedsow's game>, active.<host>=<another host's game>
 static void read_state(Library *L) {
-    char *state = read_text(VFS_SD, SS_ROOT "/state.ini", 8192);
+    char *state = read_text(VFS_SD, STATE_INI, 8192);
     char v[24], key[32];
     L->host = 0;
     L->host_chosen = false;
@@ -191,25 +136,263 @@ static void read_state(Library *L) {
     // only Seedsow; otherwise the user picks (Hosts, -)
     for (int i = 0; !L->host_chosen && i < L->hs.count; i++)
         if (L->hs.list[i].active_id[0]) { L->host = i; L->host_chosen = true; }
-    if (!L->hs.ini) L->host_chosen = true;
+    if (!L->hs.ini && (!L->hs.klfs_on || L->hs.klfs_s1)) L->host_chosen = true;
 }
 
-static bool write_state(const Library *L) {
-    char st[1600], when[32];
+// The game an older SeedSwap left in its loader's folder for the host comes along to kaiHEN's folder, once
+// kaiHEN serves the host: until then the old loader may still be what runs it.
+static void host_follow(const Host *h) {
+    char other[64], id[24];
+    if (!h->klfs || !h->active_id[0]) return;
+    builtin_id(h, id, sizeof(id));
+    if (!strcmp(h->active_id, id)) return;
+    snprintf(other, sizeof(other), LEGACY_HOST_DIRS "/%s", h->hex);
+    static const char *FILES[] = {"exefs.nsp", "romfs.bin"};
+    bool d = false;
+    for (int i = 0; i < 2; i++) {
+        char a[128], b[128];
+        snprintf(a, sizeof(a), "%s/%s", other, FILES[i]);
+        snprintf(b, sizeof(b), "%s/%s", h->dir, FILES[i]);
+        if (vfs_stat(VFS_SD, a, &d, NULL) != 0 || vfs_stat(VFS_SD, b, &d, NULL) == 0) continue;
+        mkdirs(VFS_SD, h->dir);
+        if (vfs_rename(VFS_SD, a, b) != 0) {
+            app_log("ERROR host %s: %s could not be moved to %s: %s", h->hex, a, h->dir, vfs_last_error());
+            continue;
+        }
+        app_log("host %s: %s moved to %s", h->hex, a, h->dir);
+    }
+}
+
+// What kaiHEN needs beside a game's files in a host's folder: romfs.replace, so the game's image is the whole
+// RomFS, and exefs/main.npdm, the host's NPDM with the game's process fields. Without the host's NPDM the
+// game runs with the host's own fields. A kaiHEN before level 3 reads neither file.
+static void host_dress(const Host *h) {
+    char exefs[128], err[200];
+    uint8_t *host = NULL, *game = NULL, *made = NULL;
+    size_t hn = 0, gn = 0;
+    if (!klfs_set_replace(h->dir, true)) app_log("ERROR host %s: romfs.replace could not be made", h->hex);
+    snprintf(exefs, sizeof(exefs), "%s/exefs.nsp", h->dir);
+    bool have = h->npdm && hosts_npdm(h, &host, &hn, err, sizeof(err)) && exefs_read_npdm(exefs, &game, &gn) &&
+                npdm_for_game(host, hn, game, gn, &made);
+    if (!klfs_set_npdm(h->dir, have ? made : NULL, have ? hn : 0))
+        app_log("ERROR host %s: exefs/main.npdm could not be %s", h->hex, have ? "written" : "removed");
+    free(host);
+    free(game);
+    free(made);
+}
+
+// A host back to itself: SeedSwap's two files go, the host's own loose mods come back.
+static void host_undress(const Host *h) {
+    char err[200];
+    klfs_set_replace(h->dir, false);
+    klfs_set_npdm(h->dir, NULL, 0);
+    klfs_park_own(h->dir, false, err, sizeof(err));
+}
+
+// A host this start doesn't list keeps its line (state.ini is the only record of which game is in its folder):
+// a card set up again without the old loader's hosts.ini once lost SmileBASIC 4's game that way. A host just
+// taken off the list (forget) loses its line.
+static bool write_state(const Library *L, uint64_t forget) {
+    char st[1600], when[32], v[24] = "";
+    char *old = read_text(VFS_SD, STATE_INI, 8192);
     plat_now(when, sizeof(when), false);
     int si = hosts_find(&L->hs, SEEDSOW_TITLE);
-    size_t k = (size_t)snprintf(st, sizeof(st), "active=%s\n", si >= 0 ? L->hs.list[si].active_id : "");
+    if (si < 0 && old) ini_get(old, "active", v, sizeof(v));
+    size_t k = (size_t)snprintf(st, sizeof(st), "active=%s\n", si >= 0 ? L->hs.list[si].active_id : v);
     for (int i = 0; i < L->hs.count && k < sizeof(st); i++)
         if (L->hs.list[i].id != SEEDSOW_TITLE && L->hs.list[i].active_id[0])
             k += (size_t)snprintf(st + k, sizeof(st) - k, "active.%s=%s\n", L->hs.list[i].hex, L->hs.list[i].active_id);
+    for (const char *p = old; p && *p && k < sizeof(st);) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (len && p[len - 1] == '\r') len--;
+        char hex[17] = "";
+        if (len > 24 && len < 64 && !strncmp(p, "active.", 7) && p[23] == '=') memcpy(hex, p + 7, 16);
+        char *end = NULL;
+        uint64_t id = hex[0] ? strtoull(hex, &end, 16) : 0;
+        if (id && end == hex + 16 && id != forget && hosts_find(&L->hs, id) < 0)
+            k += (size_t)snprintf(st + k, sizeof(st) - k, "%.*s\n", (int)len, p);
+        p = eol ? eol + 1 : NULL;
+    }
+    free(old);
     if (k < sizeof(st) && L->host_chosen) k += (size_t)snprintf(st + k, sizeof(st) - k, "host=%s\n", L->hs.list[L->host].hex);
     if (k < sizeof(st)) snprintf(st + k, sizeof(st) - k, "changed=%s\nby=SeedSwap\n", when);
-    return write_text(VFS_SD, SS_ROOT "/state.ini", st);
+    return write_text(VFS_SD, STATE_INI, st);
 }
 
-const char *lib_boot_step(const Library *L, bool capital) {
-    if (L->boot_pc) return capital ? "Run seedswap-boot on the computer" : "run seedswap-boot on the computer";
-    return capital ? "Run the launcher (A)" : "run the launcher (A)";
+// ---- the old loader's files (SeedSwap 1.1.0 and older), removed once nothing reads them any more
+// The release put SD:/kaihen/s2_ml.lua (it starts the loader and keeps LayeredFS off) and SD:/kaihen/ml/
+// (the loader, its install image and hosts.ini) on the card; the loader then kept its hosts' games, host files,
+// HOME code data and logs in SD:/ns2jb-modloader/, and SeedSwap its install backups in SD:/seedswap/install-backups.
+// SeedSwap 1.2.0 takes over what it needs first: hosts.ini's hosts into kaihen-hosts.ini, the hosts' games into
+// kaiHEN's folders (host_follow), the HOME code data into code_verification.bin (home_adopt). Anything else in
+// /ns2jb-modloader (another modloader's mods) stays, and so does a game that hasn't moved yet.
+
+// What this start's cleanup deleted and kept, for the dialog (lib_cleanup_note). Only a start that deleted
+// something says anything; what stays is said with it.
+static char g_clean_deleted[700], g_clean_kept[700];
+
+static void clean_note(char *buf, size_t n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void clean_note(char *buf, size_t n, const char *fmt, ...) {
+    size_t k = strlen(buf);
+    if (k + 8 >= n) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf + k, n - k, fmt, ap);
+    va_end(ap);
+}
+
+static void kaihen_text_update(void);
+
+static bool rmtree_logged(const char *path) {
+    bool d = false;
+    if (vfs_stat(VFS_SD, path, &d, NULL) != 0) return true;
+    if ((d ? vfs_rmtree(VFS_SD, path) : vfs_delete(VFS_SD, path)) != 0) {
+        app_log("ERROR old loader: %s could not be deleted: %s", path, vfs_last_error());
+        clean_note(g_clean_kept, sizeof(g_clean_kept), "SD:%s (could not be deleted)\n", path);
+        return false;
+    }
+    app_log("old loader: %s deleted", path);
+    clean_note(g_clean_deleted, sizeof(g_clean_deleted), "SD:%s\n", path);
+    return true;
+}
+
+const char *lib_cleanup_note(void) {
+    static char note[1400];
+    note[0] = 0;
+    if (!g_clean_deleted[0]) return note;
+    snprintf(note, sizeof(note), "Deleted:\n%s%s%s", g_clean_deleted, g_clean_kept[0] ? "\nKept:\n" : "", g_clean_kept);
+    size_t k = strlen(note);
+    while (k && note[k - 1] == '\n') note[--k] = 0;
+    return note;
+}
+
+void lib_cleanup_note_clear(void) { g_clean_deleted[0] = g_clean_kept[0] = 0; }
+
+static void rmdir_if_empty(const char *path) {
+    VfsEntry *e = NULL;
+    int n = 0;
+    if (vfs_list(VFS_SD, path, &e, &n) != 0) return;
+    free(e);
+    if (!n) rmtree_logged(path);
+}
+
+// hosts.ini's hosts into kaihen-hosts.ini: true when every one is there (or there was none)
+static bool legacy_hosts_kept(void) {
+    char *ini = read_text(VFS_SD, LEGACY_HOSTS_INI, 16384);
+    bool ok = true;
+    for (const char *p = ini; p && *p;) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (len && p[len - 1] == '\r') len--;
+        if (len == 21 && !strncmp(p, "host=", 5)) {
+            char hex[17];
+            memcpy(hex, p + 5, 16);
+            hex[16] = 0;
+            char *end = NULL;
+            uint64_t id = strtoull(hex, &end, 16);
+            if (end == hex + 16 && id && !klfs_hosts_add(id)) {
+                app_log("old loader: host %s from hosts.ini could not be kept; SD:/kaihen/ml stays", hex);
+                if (ok) clean_note(g_clean_kept, sizeof(g_clean_kept), "SD:/kaihen/ml (host %s isn't in SeedSwap's "
+                                   "list yet)\n", hex);
+                ok = false;
+            }
+        }
+        p = eol ? eol + 1 : NULL;
+    }
+    free(ini);
+    return ok;
+}
+
+static void old_loader_cleanup(Library *L) {
+    // the loader's start file: SeedSwap 1.2.0 never uses the loader, and while it is there LayeredFS stays off.
+    // Gone, it still holds LayeredFS off until the console restarts (the library is loaded again meanwhile).
+    static bool removed;
+    if (L->old_loader && rmtree_logged(OLD_LOADER)) removed = true;
+    if (removed) L->old_loader = L->old_loader_gone = true;
+    // the rest only once kaiHEN serves Switch 1 and Switch 2 hosts (level 2), so everything has moved over
+    if (L->old_loader || klfs_level() < 2) {
+        bool d = false;
+        if (vfs_stat(VFS_SD, "/ns2jb-modloader", &d, NULL) == 0 || vfs_stat(VFS_SD, "/kaihen/ml", &d, NULL) == 0)
+            clean_note(g_clean_kept, sizeof(g_clean_kept), "The loader's other files, until kaiHEN's LayeredFS "
+                       "is on (kaiHEN 20261128.1 or newer)\n");
+        return;
+    }
+    rmtree_logged(OLD_LOADER ".off");
+    bool d = false;
+    if (vfs_stat(VFS_SD, "/kaihen/ml", &d, NULL) == 0 && legacy_hosts_kept()) rmtree_logged("/kaihen/ml");
+    for (int i = 0; i < L->hs.count; i++) {   // a host's old folder, once its game has moved (host_follow)
+        char p[64];
+        snprintf(p, sizeof(p), LEGACY_HOST_DIRS "/%s", L->hs.list[i].hex);
+        rmdir_if_empty(p);
+    }
+    for (int s = 1; s <= 9; s++) {             // the old install image's spare host slots
+        char p[64];
+        snprintf(p, sizeof(p), LEGACY_HOST_DIRS "/01ffffffffff%d000", s);
+        rmdir_if_empty(p);
+    }
+    rmtree_logged("/ns2jb-modloader/hosts");
+    rmtree_logged("/ns2jb-modloader/logs");
+    if (!home_old_codeinfo_needed()) rmtree_logged(HOME_OLD_CODEINFO_DIR);
+    else if (vfs_stat(VFS_SD, HOME_OLD_CODEINFO_DIR, &d, NULL) == 0)
+        clean_note(g_clean_kept, sizeof(g_clean_kept), "SD:" HOME_OLD_CODEINFO_DIR " (games on HOME still use it)\n");
+    rmdir_if_empty(LEGACY_HOST_DIRS);
+    rmdir_if_empty("/ns2jb-modloader");
+    if (vfs_stat(VFS_SD, "/ns2jb-modloader", &d, NULL) == 0)
+        clean_note(g_clean_kept, sizeof(g_clean_kept), "SD:/ns2jb-modloader (other files are in it: games not "
+                   "moved yet, or another modloader's mods)\n");
+    char old_backups[SS_PATH_MAX + 20];
+    snprintf(old_backups, sizeof(old_backups), "%s/install-backups", SS_ROOT);
+    rmtree_logged(old_backups);
+}
+
+// ---- which kaiHEN runs, for the Log tab: its HEN's size names the release; the level says the rest
+static char g_kaihen_text[96];
+
+static void kaihen_text_update(void) {
+    static const struct { int64_t size; const char *name; } HENS[] = {
+        {213444, "20261128"}, {213395, "20261128.1"}, {227537, "20261128.1 with PR 34"}, {224304, "20261201"},
+        {224355, "20261201.1"},
+    };
+    int level = klfs_level();
+    const char *name = NULL;
+    int64_t size = -1;
+    if (level >= 0 && vfs_stat(VFS_SD, "/kaihen/bin/hen/main", NULL, &size) == 0)
+        for (size_t i = 0; i < sizeof(HENS) / sizeof(*HENS); i++)
+            if (HENS[i].size == size) name = HENS[i].name;
+    char kai[48];
+    if (level < 0) snprintf(kai, sizeof(kai), "kaiHEN isn't running");
+    else if (name) snprintf(kai, sizeof(kai), "kaiHEN %s", name);
+    else snprintf(kai, sizeof(kai), "kaiHEN%s", level >= 3 ? " 20261201 or newer" : "");
+    const char *sig = "";
+    if (level >= 0) {
+        SigSource src = plat_signature_source();
+        int on = src == SIGSRC_HEN || src == SIGSRC_PLUGIN ? plat_signature_patches() : -1;
+        sig = src == SIGSRC_HEN ? (on == 1 ? ", signature patches on" : ", signature patches off")
+            : src == SIGSRC_PLUGIN ? (on == 1 ? ", signature patches on (plugin)" : ", signature patches off (plugin)")
+            : src == SIGSRC_PLUGIN_OLD_HEN ? ", plugin needs kaiHEN 20261201.1"
+            : src == SIGSRC_PLUGIN_NO_FS ? ", plugin not working"
+            : src == SIGSRC_PLUGIN_OUTDATED ? ", old plugin running" : "";
+    }
+    snprintf(g_kaihen_text, sizeof(g_kaihen_text), "%s%s%s", kai, level == 0 ? ", LayeredFS off" : "", sig);
+    static char logged[96];
+    if (strcmp(logged, g_kaihen_text)) {
+        app_log("%s", g_kaihen_text);
+        snprintf(logged, sizeof(logged), "%s", g_kaihen_text);
+    }
+}
+
+const char *lib_kaihen_text(void) { return g_kaihen_text; }
+
+const char *lib_klfs_off(const Library *L) {
+    if (L->old_loader_gone)
+        return "SeedSwap removed its old loader (SD:" OLD_LOADER "). Restart the console to turn kaiHEN's "
+               "LayeredFS on.";
+    if (L->old_loader)
+        return "SeedSwap's old loader is still on the SD card and keeps kaiHEN's LayeredFS off. Delete "
+               "SD:" OLD_LOADER " and restart.";
+    return "kaiHEN's LayeredFS isn't on. SeedSwap needs kaiHEN 20261128.1 or newer; "
+           "SD:/kaihen/layeredfs/status.txt says why it's off.";
 }
 
 const Host *lib_host(const Library *L) { return &L->hs.list[L->host]; }
@@ -218,50 +401,35 @@ const Host *lib_game_host(const Library *L, const Game *g) {
     return g->host >= 0 && g->host < L->hs.count ? &L->hs.list[g->host] : NULL;
 }
 
-static bool title_in(const char *list, const char *hex) {
-    for (const char *p = list; (p = strstr(p, hex)); p += 16)
-        if ((p == list || p[-1] == ' ' || p[-1] == ',') && (p[16] == 0 || p[16] == ',' || p[16] == ' ')) return true;
-    return false;
-}
-
 void lib_load(Library *L) {
     lib_free(L);
-    mkdirs(VFS_SD, SS_ROOT "/games");
-    // loader capability: an install image built for switching on the console says so
-    char *img = read_text(VFS_SD, INSTALL_DIR "/image.lua", 256 * 1024);
-    L->live_sizes = img && strstr(img, "live_sizes = true");
-    L->image_guard_user[0] = L->image_guard_program[0] = 0;
-    const char *gb = img ? strstr(img, "guard = {") : NULL;
-    const char *gu = gb ? strstr(gb, "user = \"") : NULL;
-    const char *gp = gb ? strstr(gb, "program = \"") : NULL;
-    if (gu && strlen(gu + 8) >= 32) snprintf(L->image_guard_user, sizeof(L->image_guard_user), "%.32s", gu + 8);
-    if (gp && strlen(gp + 11) >= 16) snprintf(L->image_guard_program, sizeof(L->image_guard_program), "%.16s", gp + 11);
-    free(img);
-    load_loader_state(L);
-    // the hosts; the NPDMs the loader's reports hold for hosts that lack one
+    mkdirs(VFS_SD, GAMES_DIR);
+    bool od = false;
+    L->old_loader = vfs_stat(VFS_SD, OLD_LOADER, &od, NULL) == 0;
+    // the hosts, and what the console and kaiHEN give of their NPDMs
     hosts_load(&L->hs);
     hosts_import(&L->hs);
-    for (int i = 0; i < L->hs.count; i++) hosts_request(&L->hs.list[i]);   // the loader fills it when that game starts
+    for (int i = 0; i < L->hs.count; i++) hosts_request(&L->hs.list[i]);
     read_state(L);
+    for (int i = 0; i < L->hs.count; i++) host_follow(&L->hs.list[i]);
     save_set_title(L->hs.list[L->host].id);
-    // the play user: config.ini, else the loader guard's user; never the user SeedSwap runs on
+    // the play user: config.ini; never the user SeedSwap runs on
     users_load(L);
-    L->boot_pc = L->boot_log ? L->boot_log == 2 : users_ns2jb_route();
-    for (int i = 0; i < L->hs.count; i++)
-        L->hs.list[i].unserved = L->loader == LOADER_FIXED || !lib_host_served(L, &L->hs.list[i]);
-    hosts_boot_step(lib_boot_step(L, false), L->loader != LOADER_OFF);
+    home_adopt();
+    old_loader_cleanup(L);
+    kaihen_text_update();
 
     // games parked or described under /seedswap/games/<id>/
     VfsEntry *e;
     int n;
-    if (vfs_list(VFS_SD, SS_ROOT "/games", &e, &n) == 0) {
+    if (vfs_list(VFS_SD, GAMES_DIR, &e, &n) == 0) {
         for (int i = 0; i < n && L->count < MAX_GAMES - 1 - HOSTS_MAX; i++) {
             if (!e[i].is_dir) continue;
             Game *g = &L->games[L->count++];
             memset(g, 0, sizeof(*g));
             g->host = -1;
             char dir[256], p[300];
-            snprintf(dir, sizeof(dir), SS_ROOT "/games/%s", e[i].name);
+            snprintf(dir, sizeof(dir), "%s/%s", GAMES_DIR, e[i].name);
             snprintf(g->id, sizeof(g->id), "%s", e[i].name);
             snprintf(p, sizeof(p), "%s/game.ini", dir);
             char *ini = read_text(VFS_SD, p, 16384);
@@ -308,22 +476,50 @@ void lib_load(Library *L) {
     }
 
     // the hosts' folders
-    bool d = false;
+    bool d = false, found = false;
     for (int hi = 0; hi < L->hs.count; hi++) {
         Host *h = &L->hs.list[hi];
         char pr[96], pe[96];
         snprintf(pr, sizeof(pr), "%s/romfs.bin", h->dir);
         snprintf(pe, sizeof(pe), "%s/exefs.nsp", h->dir);
         h->overlay_present = vfs_stat(VFS_SD, pr, &d, &h->overlay_romfs) == 0 && vfs_stat(VFS_SD, pe, &d, &h->overlay_exefs) == 0;
-        if (!h->overlay_present) continue;
+        if (!h->overlay_present) {
+            char e2[200];
+            klfs_set_npdm(h->dir, NULL, 0);
+            klfs_park_own(h->dir, false, e2, sizeof(e2));
+            continue;
+        }
         Game *act = NULL;
         for (int i = 0; i < L->count; i++)
             if (!strcmp(L->games[i].id, h->active_id) && !L->games[i].parked && L->games[i].host < 0 && !L->games[i].unknown)
                 act = &L->games[i];
+        // state.ini doesn't name it (its line was lost): the one library game without files whose recorded sizes
+        // are exactly those of the folder's two files
+        if (!act) {
+            Game *only = NULL;
+            int matches = 0;
+            for (int i = 0; i < L->count; i++) {
+                Game *g = &L->games[i];
+                if (g->builtin || g->unknown || g->parked || g->host >= 0 || g->romfs_size <= 0 ||
+                    g->romfs_size != h->overlay_romfs || (g->exefs_size >= 0 && g->exefs_size != h->overlay_exefs))
+                    continue;
+                only = g;
+                matches++;
+            }
+            if (matches == 1) {
+                app_log("host %s: state.ini %s; %s (%s) has the sizes of the files in %s, so it is that game", h->hex,
+                        h->active_id[0] ? "names a game that isn't there" : "doesn't say which game is in it", only->id,
+                        only->name, h->dir);
+                snprintf(h->active_id, sizeof(h->active_id), "%s", only->id);
+                act = only;
+                found = true;
+            }
+        }
         if (act && (act->romfs_size < 0 || act->romfs_size == h->overlay_romfs)) {
             act->host = hi;
             act->romfs_size = h->overlay_romfs;
             act->exefs_size = h->overlay_exefs;
+            host_dress(h);
         } else if (L->count < MAX_GAMES - 1) {
             Game *g = &L->games[L->count++];
             memset(g, 0, sizeof(*g));
@@ -339,6 +535,7 @@ void lib_load(Library *L) {
             g->host = hi;
         }
     }
+    if (found) write_state(L, 0);
     Host *H = &L->hs.list[L->host];
     L->overlay_present = H->overlay_present;
     L->overlay_romfs = H->overlay_romfs;
@@ -373,7 +570,7 @@ void lib_load(Library *L) {
 
     qsort(L->games, (size_t)L->count, sizeof(Game), cmp_games);
 
-    L->journal_pending = vfs_stat(VFS_SD, SS_ROOT "/journal.ini", &d, NULL) == 0;
+    L->journal_pending = vfs_stat(VFS_SD, JOURNAL_INI, &d, NULL) == 0;
     L->sd_free = vfs_free_space(VFS_SD);
 
     // which hosts the play user has a save for; the shown host's save
@@ -398,41 +595,10 @@ void lib_load(Library *L) {
 static bool compat_paths(const Library *L, const Game *g, char *exefs, size_t en, char *gdir, size_t gn) {
     const Host *h = lib_game_host(L, g);
     if (g->builtin || g->unknown || !g->title_id || !(h || g->parked)) return false;
-    snprintf(gdir, gn, SS_ROOT "/games/%s", g->id);
+    snprintf(gdir, gn, "%s/%s", GAMES_DIR, g->id);
     if (h) snprintf(exefs, en, "%s/exefs.nsp", h->dir);
     else snprintf(exefs, en, "%s/exefs.nsp", gdir);
     return true;
-}
-
-// The image in a host's folder must carry that host's own signed NPDM: Loader refuses another's.
-// Rewrites main.npdm when it is not the host's (hosts.h exefs_rehost); Nintendo's-patch records follow.
-static bool fit_host(Library *L, int host, const char *game_id, const char *exefs, ProgressFn cb, char *err, size_t errn) {
-    const Host *h = &L->hs.list[host];
-    uint8_t *cur = NULL, *npdm = NULL;
-    size_t cn = 0, n = 0;
-    if (h->id == SEEDSOW_TITLE) {
-        // as before hosts: an image whose NPDM can't be read is moved as it is; one built for Seedsow
-        // needs nothing (also when Seedsow's NPDM is nowhere else on the card)
-        if (!exefs_read_npdm(exefs, &cur, &cn)) {
-            app_log("%s: the code image's main.npdm can't be read; moved to Seedsow as it is", game_id);
-            return true;
-        }
-        bool seedsow = host_npdm_valid(cur, cn);
-        free(cur);
-        if (seedsow) return true;
-    }
-    if (!hosts_npdm(h, &npdm, &n, err, errn)) return false;
-    char gdir[160], old_key[17] = "", new_key[17] = "";
-    snprintf(gdir, sizeof(gdir), SS_ROOT "/games/%s", game_id);
-    bool have_key = compat_image_key(exefs, old_key), changed = false;
-    bool ok = exefs_rehost(exefs, npdm, n, &changed, cb, err, errn);
-    free(npdm);
-    if (ok && changed) {
-        app_log("%s: code image moved to host %s (%s)", game_id, h->hex, h->name);
-        if (have_key && compat_image_key(exefs, new_key)) compat_rekey(gdir, old_key, new_key);
-    }
-    if (!ok) app_log("ERROR %s", err);
-    return ok;
 }
 
 bool lib_compat_wanted(const Library *L, int idx) {
@@ -449,7 +615,19 @@ bool lib_compat(Library *L, int idx, bool apply, ProgressFn cb, char *err, size_
         snprintf(err, errn, "This entry has no game files of its own on the SD card.");
         return false;
     }
-    return compat_run(exefs, gdir, g->title_id, apply, &g->compat, cb, err, errn);
+    if (!apply) return compat_run(exefs, gdir, g->title_id, false, &g->compat, cb, err, errn);
+    char folder[200];
+    snprintf(folder, sizeof(folder), "%.*s", (int)(strlen(exefs) - strlen("/exefs.nsp")), exefs);
+    bool code_was_on = false;
+    if (!mods_code_off(folder, gdir, &code_was_on, err, errn)) return false;
+    bool ok = compat_run(exefs, gdir, g->title_id, true, &g->compat, cb, err, errn);
+    char e2[300] = "";
+    if (!mods_code_on(folder, gdir, g->title_id, e2, sizeof(e2))) {
+        app_log("ERROR mods: the code mods could not be put back after Nintendo's patches: %s", e2);
+        if (ok) snprintf(err, errn, "The code mods could not be put back: %s", e2);
+        ok = false;
+    }
+    return ok;
 }
 
 bool lib_compat_revert(Library *L, int idx, char *err, size_t errn) {
@@ -459,9 +637,18 @@ bool lib_compat_revert(Library *L, int idx, char *err, size_t errn) {
         snprintf(err, errn, "This entry has no game files of its own on the SD card.");
         return false;
     }
-    if (!compat_revert(exefs, gdir, &g->compat, err, errn)) return false;
-    // the image put back may have been made for another host
-    return g->host < 0 || fit_host(L, g->host, g->id, exefs, NULL, err, errn);
+    char folder[200];
+    snprintf(folder, sizeof(folder), "%.*s", (int)(strlen(exefs) - strlen("/exefs.nsp")), exefs);
+    bool code_was_on = false;
+    if (!mods_code_off(folder, gdir, &code_was_on, err, errn)) return false;
+    bool ok = compat_revert(exefs, gdir, &g->compat, err, errn);
+    char e2[300] = "";
+    if (!mods_code_on(folder, gdir, g->title_id, e2, sizeof(e2))) {
+        app_log("ERROR mods: the code mods could not be put back: %s", e2);
+        if (ok) snprintf(err, errn, "The code mods could not be put back: %s", e2);
+        ok = false;
+    }
+    return ok;
 }
 
 const char *lib_dlc_blocker(const Library *L, int idx) {
@@ -469,11 +656,15 @@ const char *lib_dlc_blocker(const Library *L, int idx) {
     char exefs[256], gdir[160];
     if (!compat_paths(L, g, exefs, sizeof(exefs), gdir, sizeof(gdir))) return "This entry has no game files of its own on the SD card.";
     if (L->journal_pending) return "The last switch didn't finish. Check the Log tab first.";
-    if (g->host >= 0 && L->loader == LOADER_FIXED)
-        return "Reboot first, or switch to another game, add it, and switch back.";
-    if (g->host >= 0 && L->loader == LOADER_OFF && !L->live_sizes)
-        return "This loader can't handle the game changing size. Use the PC tools for this game.";
-    return NULL;
+    return NULL;   // kaiHEN reads the files at every launch
+}
+
+// After other work on the files: the mods that were built in go back in. A failure leaves them off (the Mods
+// page then shows them waiting), and the work itself still counts.
+static void mods_back(const char *folder, const char *gdir, uint64_t title_id, const char *names, ProgressFn cb) {
+    char e2[300] = "";
+    if (names[0] && !mods_resume(folder, gdir, title_id, names, cb, e2, sizeof(e2)))
+        app_log("ERROR mods: not put back after the add-on content: %s", e2);
 }
 
 bool lib_dlc_built_in(const Game *g, uint64_t dlc_title_id) {
@@ -492,12 +683,15 @@ bool lib_dlc_add(Library *L, int idx, const char *nsp_path, const char *keys_pat
         snprintf(err, errn, "%s", why);
         return false;
     }
-    char gdir[160], folder[160];
+    char gdir[160], folder[160], names[2048];
     const Host *h = lib_game_host(L, g);
-    snprintf(gdir, sizeof(gdir), SS_ROOT "/games/%s", g->id);
+    snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, g->id);
     snprintf(folder, sizeof(folder), "%s", h ? h->dir : gdir);
-    return dlc_add(nsp_path, keys_path, folder, gdir, g->title_id, g->version_code, siblings, nsiblings, cb, res, err,
-                   errn);
+    if (!mods_suspend(folder, gdir, names, sizeof(names), err, errn)) return false;
+    bool ok = dlc_add(nsp_path, keys_path, folder, gdir, g->title_id, g->version_code, siblings, nsiblings, cb, res, err,
+                      errn);
+    mods_back(folder, gdir, g->title_id, names, cb);
+    return ok;
 }
 
 bool lib_dlc_add_many(Library *L, int idx, const char *const *nsp_paths, int npaths, const char *keys_path,
@@ -508,12 +702,15 @@ bool lib_dlc_add_many(Library *L, int idx, const char *const *nsp_paths, int npa
         snprintf(err, errn, "%s", why);
         return false;
     }
-    char gdir[160], folder[160];
+    char gdir[160], folder[160], names[2048];
     const Host *h = lib_game_host(L, g);
-    snprintf(gdir, sizeof(gdir), SS_ROOT "/games/%s", g->id);
+    snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, g->id);
     snprintf(folder, sizeof(folder), "%s", h ? h->dir : gdir);
-    return dlc_add_many(nsp_paths, npaths, keys_path, folder, gdir, g->title_id, g->version_code, siblings, nsiblings,
-                        cb, res, err, errn);
+    if (!mods_suspend(folder, gdir, names, sizeof(names), err, errn)) return false;
+    bool ok = dlc_add_many(nsp_paths, npaths, keys_path, folder, gdir, g->title_id, g->version_code, siblings,
+                           nsiblings, cb, res, err, errn);
+    mods_back(folder, gdir, g->title_id, names, cb);
+    return ok;
 }
 
 bool lib_dlc_remove(Library *L, int idx, char *err, size_t errn) {
@@ -524,9 +721,176 @@ bool lib_dlc_remove(Library *L, int idx, char *err, size_t errn) {
         return false;
     }
     const Host *h = lib_game_host(L, g);
-    if (!dlc_remove(h ? h->dir : gdir, gdir, err, errn)) return false;
-    // the image without DLC may have been made for another host
-    return !h || fit_host(L, g->host, g->id, exefs, NULL, err, errn);
+    char names[2048];
+    if (!mods_suspend(h ? h->dir : gdir, gdir, names, sizeof(names), err, errn)) return false;
+    bool ok = dlc_remove(h ? h->dir : gdir, gdir, err, errn);
+    mods_back(h ? h->dir : gdir, gdir, g->title_id, names, NULL);
+    return ok;
+}
+
+// ---- deleting a game from the library
+
+// The host whose folder holds game g's files, or that state.ini says holds it (also when the sizes there
+// don't match, which shows the files as an unknown game)
+static const Host *holding_host(const Library *L, const Game *g) {
+    const Host *h = lib_game_host(L, g);
+    for (int i = 0; !h && i < L->hs.count; i++)
+        if (!strcmp(L->hs.list[i].active_id, g->id)) h = &L->hs.list[i];
+    return h;
+}
+
+// a library folder name: no path in it
+static bool plain_id(const char *id) {
+    return id[0] && id[0] != '.' && !strchr(id, '/') && !strchr(id, '\\');
+}
+
+const char *lib_delete_blocker(const Library *L, int idx) {
+    static char why[320];
+    const Game *g = &L->games[idx];
+    if (g->builtin) return "This is the host game itself, not a game in SeedSwap's library.";
+    if (g->unknown) return "SeedSwap doesn't know which game this is, so it won't delete it.";
+    if (!plain_id(g->id)) return "This entry's folder has an odd name. Delete it by hand.";
+    if (L->journal_pending) return "The last switch didn't finish. Check the Log tab first.";
+    const Host *h = holding_host(L, g);
+    if (h && g->title_id && g->title_id == h->id)
+        snprintf(why, sizeof(why), "%s is on HOME. Remove it from HOME first.", g->name);
+    else if (h)
+        snprintf(why, sizeof(why), "%s is in %s now. Put another game in %s, or switch %s back to itself, first.",
+                 g->name, h->name, h->name, h->name);
+    else
+        return NULL;
+    return why;
+}
+
+void lib_delete_sizes(const Library *L, int idx, int64_t *game_bytes, int64_t *save_bytes) {
+    const Game *g = &L->games[idx];
+    char p[160];
+    TreeStats st = {0};
+    bool d = false;
+    snprintf(p, sizeof(p), "%s/%s", GAMES_DIR, g->id);
+    *game_bytes = tree_stats(VFS_SD, p, &st) ? st.bytes : 0;
+    snprintf(p, sizeof(p), "%s/%s", SAVES_DIR, g->id);
+    memset(&st, 0, sizeof(st));
+    *save_bytes = vfs_stat(VFS_SD, p, &d, NULL) == 0 && d && tree_stats(VFS_SD, p, &st) ? st.bytes : -1;
+}
+
+bool lib_delete(Library *L, int idx, bool saves, char *err, size_t errn) {
+    const Game *g = &L->games[idx];
+    err[0] = 0;
+    const char *why = lib_delete_blocker(L, idx);
+    if (why) {
+        snprintf(err, errn, "%s", why);
+        return false;
+    }
+    char gdir[160], sdir[160];
+    snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, g->id);
+    snprintf(sdir, sizeof(sdir), "%s/%s", SAVES_DIR, g->id);
+    TreeStats st = {0};
+    tree_stats(VFS_SD, gdir, &st);
+    bool d = false;
+    if (vfs_stat(VFS_SD, gdir, &d, NULL) == 0 && vfs_rmtree(VFS_SD, gdir) != 0) {
+        snprintf(err, errn, "SD:%s couldn't be deleted: %s", gdir, vfs_last_error());
+        app_log("ERROR delete %s: %s", g->id, err);
+        return false;
+    }
+    app_log("deleted %s (%s) from the library: SD:%s, %d files, %lld bytes", g->name, g->id, gdir, st.files,
+            (long long)st.bytes);
+    if (!saves || vfs_stat(VFS_SD, sdir, &d, NULL) != 0) return true;
+    if (vfs_rmtree(VFS_SD, sdir) != 0) {
+        snprintf(err, errn, "Its saves in SD:%s couldn't be deleted: %s", sdir, vfs_last_error());
+        app_log("ERROR delete %s: %s", g->id, err);
+    } else {
+        app_log("deleted %s's saves: SD:%s", g->id, sdir);
+    }
+    return true;
+}
+
+int lib_mods_scan(const Library *L, int idx, ModSet *out) {
+    const Game *g = &L->games[idx];
+    char exefs[256], gdir[160];
+    memset(out, 0, sizeof(*out));
+    if (!compat_paths(L, g, exefs, sizeof(exefs), gdir, sizeof(gdir))) return -1;
+    return mods_scan(g->title_id, gdir, out);
+}
+
+const char *lib_mods_blocker(const Library *L, int idx) { return lib_dlc_blocker(L, idx); }
+
+bool lib_mods_set_on(Library *L, int idx, const char *name, bool on) {
+    char gdir[160];
+    snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, L->games[idx].id);
+    return mods_set_on(gdir, name, on);
+}
+
+bool lib_mods_apply(Library *L, int idx, const ModSet *set, ProgressFn cb, ModResult *res, char *err, size_t errn) {
+    Game *g = &L->games[idx];
+    memset(res, 0, sizeof(*res));
+    const char *why = lib_mods_blocker(L, idx);
+    if (why) {
+        snprintf(err, errn, "%s", why);
+        return false;
+    }
+    char gdir[160], folder[160];
+    const Host *h = lib_game_host(L, g);
+    snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, g->id);
+    snprintf(folder, sizeof(folder), "%s", h ? h->dir : gdir);
+    return mods_apply(folder, gdir, g->title_id, set, cb, res, err, errn);
+}
+
+int lib_kaihen_titles(const Library *L, KaihenTitle *out, int max) {
+    VfsEntry *e = NULL;
+    int n = 0, count = 0;
+    if (vfs_list(VFS_SD, MODS_DIR, &e, &n) != 0) return 0;
+    AppEntry *apps = malloc(256 * sizeof(AppEntry));
+    int napps = apps ? apps_list(apps, 256) : 0;
+    for (int i = 0; i < n && count < max; i++) {
+        char *end = NULL;
+        uint64_t id = strtoull(e[i].name, &end, 16);
+        if (!e[i].is_dir || strlen(e[i].name) != 16 || (end && *end) || !klfs_covers(id)) continue;
+        if (L->hs.klfs_on && !klfs_serves(id)) continue;   // a Switch 1 game under kaiHEN 20261128
+        bool library = false;
+        for (int k = 0; k < L->count; k++) {
+            const Game *g = &L->games[k];
+            library |= !g->builtin && !g->unknown && g->title_id == id && (g->host >= 0 || g->parked);
+        }
+        if (library) continue;
+        KaihenTitle *t = &out[count++];
+        memset(t, 0, sizeof(*t));
+        t->id = id;
+        klfs_dir(id, t->dir, sizeof(t->dir));
+        snprintf(t->rec, sizeof(t->rec), "%s/kaihen-mods/%016llx", SS_ROOT, (unsigned long long)id);
+        snprintf(t->name, sizeof(t->name), "Installed game %016llX", (unsigned long long)id);
+        for (int a = 0; a < napps; a++)
+            if ((apps[a].id & ~0xfffull) == (id & ~0xfffull) && apps[a].name[0])
+                snprintf(t->name, sizeof(t->name), "%s", apps[a].name);
+    }
+    free(apps);
+    free(e);
+    return count;
+}
+
+const char *lib_kaihen_blocker(const Library *L, const KaihenTitle *t) {
+    static char why[200];
+    if (!L->hs.klfs_on) return lib_klfs_off(L);
+    for (int i = 0; i < L->hs.count; i++) {
+        const Host *h = &L->hs.list[i];
+        if ((h->id & ~0xfffull) != (t->id & ~0xfffull) || !h->overlay_present) continue;
+        snprintf(why, sizeof(why), "%s has a game in it. Switch it back to itself first.", h->name);
+        return why;
+    }
+    return NULL;
+}
+
+bool lib_self_hosted(const Library *L, const Game *g) {
+    const Host *H = lib_host(L);
+    return H && !g->builtin && g->title_id && g->title_id == H->id;
+}
+
+// A switch within a game's own host (one added to HOME): the host entry and the game's library copy are the
+// same title with the same save, which is never swapped.
+static bool switch_own(const Library *L, int idx) {
+    int ai = lib_active(L);
+    const Game *to = &L->games[idx], *from = ai >= 0 ? &L->games[ai] : NULL;
+    return (to->builtin || lib_self_hosted(L, to)) && (!from || from->builtin || lib_self_hosted(L, from));
 }
 
 // moving: game idx is in another host and would come here with lib_move (its files aren't parked)
@@ -541,6 +905,9 @@ static const char *switch_blocker(const Library *L, int idx, bool moving) {
                  L->hs.list[g->host].name);
         return why;
     }
+    // A game runs under its host's identity, and only a 0x01 host gives it the Switch 1 compatibility
+    // layer, so a game and its host have to be the same kind: Switch 2 games in a Switch 2 host,
+    // Switch 1 games in a Switch 1 host. Said before the fixable blockers below, because this one isn't.
     if (!g->builtin) {
         unsigned hns = (unsigned)(H->id >> 56), gns = (unsigned)(g->title_id >> 56);
         if (!g->title_id && hns != 0x01)
@@ -552,50 +919,43 @@ static const char *switch_blocker(const Library *L, int idx, bool moving) {
         }
     }
     if (L->journal_pending) return "The last switch didn't finish. Check the Log tab first.";
-    if (L->loader == LOADER_FIXED) {
-        snprintf(why, sizeof(why), "Restart and %s first.", lib_boot_step(L, false));
-        return why;
+    // kaiHEN's LayeredFS reads the host's folder at every launch; the host itself needs nothing of it
+    if (!g->builtin && !H->klfs)
+        return L->hs.klfs_on ? "kaiHEN 20261128 leaves Switch 1 games out. This host needs kaiHEN 20261128.1 or newer."
+                             : lib_klfs_off(L);
+    if (!g->builtin && g->parked && !moving && klfs_level() < 3) {
+        char romfs[96];
+        snprintf(romfs, sizeof(romfs), "%s/%s/romfs.bin", GAMES_DIR, g->id);
+        if (klfs_split(romfs))
+            return "On this card the game is stored in parts, which this kaiHEN can't read. It needs a newer kaiHEN "
+                   "or an exFAT card.";
     }
-    if (L->loader == LOADER_OFF && !L->live_sizes) return "This loader can't switch games. Install the newer loader.";
-    if (L->loader == LOADER_LIVE && L->loader_titles[0] && !title_in(L->loader_titles, H->hex)) {
-        snprintf(why, sizeof(why), "Restart and %s first.", lib_boot_step(L, false));
-        return why;
-    }
-    const char *gprog = L->loader == LOADER_LIVE ? L->loader_guard_program : L->image_guard_program;
-    if (!g->builtin && gprog[0] && strcmp(gprog, "ffffffffffffffff") && strcmp(gprog, H->hex)) {
-        snprintf(why, sizeof(why), "The loader's save guard doesn't cover %s. Install the image with host slots.", H->name);
-        return why;
-    }
-    if (!L->play_user_set) return "Choose who plays first: Saves tab, Y.";
-    const char *guard = L->loader == LOADER_LIVE ? (L->loader_guard ? L->loader_guard_user : "") : L->image_guard_user;
-    if (users_guard_follows() && users_guard_differs(L->play_user_hex)) {
-        snprintf(why, sizeof(why), "The loader isn't set up for %s yet. Choose the play user again in Saves (Y).",
-                 L->play_user_name);
-        return why;
-    }
-    if (guard[0] && strcmp(guard, L->play_user_hex)) {
-        if (!users_guard_follows())
-            return "The loader is set up for a different user than the play user. Pick that user in Saves (Y).";
-        snprintf(why, sizeof(why), "Restart and %s so the loader is set up for %s.", lib_boot_step(L, false), L->play_user_name);
-        return why;
-    }
+    // within a game's own host that has no save yet (just added to HOME), no save is read or written
+    bool saveless = !moving && !L->play_user_has_save && switch_own(L, idx);
+    if (!L->play_user_set && !saveless) return "Choose who plays first: Saves tab, Y.";
     if (lib_active(L) >= 0 && L->games[lib_active(L)].unknown)
         return "The active game isn't known to SeedSwap. Push it again from the PC first so it isn't lost.";
     if (!g->builtin && !g->parked && !moving) return "This game's files are missing from the SD card.";
-    if (uid_protected(&L->play_user))
+    if (uid_protected(&L->play_user) && !saveless)
         return "The play user can't be used. Pick another in Saves (Y).";
-    if (!L->play_user_has_save) {
+    if (!L->play_user_has_save && !saveless) {
         snprintf(why, sizeof(why), "Start %s once on the play user first.", H->name);
         return why;
     }
-    if (!g->builtin && !H->npdm) return hosts_unknown_text(H);
     return NULL;
 }
 
 const char *lib_switch_blocker(const Library *L, int idx) { return switch_blocker(L, idx, false); }
 
+bool lib_host_unguarded(const Library *L) {
+    const Host *h = lib_host(L);
+    return h->id == SEEDSOW_TITLE || h->id == SEEDSOW_DEMO_TITLE ||
+           ((h->id == SMILEBASIC_TITLE || h->id == SMILEBASIC_DEMO_TITLE) && users_ns2jb_route());
+}
+
 bool lib_host_served(const Library *L, const Host *h) {
-    return L->loader != LOADER_LIVE || !L->loader_titles[0] || title_in(L->loader_titles, h->hex);
+    (void)L;
+    return h->klfs;
 }
 
 const char *lib_move_blocker(const Library *L, int idx) {
@@ -604,10 +964,6 @@ const char *lib_move_blocker(const Library *L, int idx) {
     if (g->builtin || g->unknown || g->host < 0 || g->host == L->host || g->host >= L->hs.count)
         return "This game can't be moved.";
     const Host *from = &L->hs.list[g->host];
-    if (L->loader == LOADER_LIVE && L->loader_titles[0] && !title_in(L->loader_titles, from->hex)) {
-        snprintf(why, sizeof(why), "Restart and %s first.", lib_boot_step(L, false));
-        return why;
-    }
     if (!from->user_save) {
         snprintf(why, sizeof(why), "The play user has no %s save, so its save can't be taken out.", from->name);
         return why;
@@ -678,7 +1034,7 @@ static bool backup_save(Library *L, char *out_dir, size_t on, ProgressFn cb, cha
     char stamp[24];
     plat_now(stamp, sizeof(stamp), true);
     int a = lib_active(L);
-    snprintf(out_dir, on, SS_ROOT "/backups/%s-%s-%.8s", stamp, a >= 0 ? L->games[a].id : "unknown", L->play_user_hex);
+    snprintf(out_dir, on, "%s/%s-%s-%.8s", BACKUPS_DIR, stamp, a >= 0 ? L->games[a].id : "unknown", L->play_user_hex);
     if (save_mount(&L->play_user, false) != 0) { fail(err, errn, "open the save"); return false; }
     TreeStats st = {0};
     tree_stats(VFS_SAVE, "/", &st);
@@ -762,7 +1118,7 @@ static void prune_backups(Library *L, int keep) {
     load_backups(L);
     for (int i = keep; i < L->backup_count; i++) {
         char p[256];
-        snprintf(p, sizeof(p), SS_ROOT "/backups/%s", L->backups[i].dir);
+        snprintf(p, sizeof(p), "%s/%s", BACKUPS_DIR, L->backups[i].dir);
         vfs_rmtree(VFS_SD, p);
     }
     load_backups(L);
@@ -782,7 +1138,7 @@ bool saves_backup_now(Library *L, const char *why, ProgressFn cb, char *err, siz
 bool saves_restore(Library *L, int bi, ProgressFn cb, char *err, size_t errn) {
     if (bi < 0 || bi >= L->backup_count) return false;
     char src[256], safety[256];
-    snprintf(src, sizeof(src), SS_ROOT "/backups/%s", L->backups[bi].dir);
+    snprintf(src, sizeof(src), "%s/%s", BACKUPS_DIR, L->backups[bi].dir);
     app_log("restore %s into the save of %s", src, L->play_user_hex);
     if (!backup_save(L, safety, sizeof(safety), cb, err, errn)) return false;
     int a = lib_active(L);
@@ -816,6 +1172,16 @@ bool lib_host_adds_settings(const Game *g, const Host *H, char *desc, size_t n) 
     return any;
 }
 
+// The slot a game's save is kept in when it leaves the host: a game in its own host shares the host entry's.
+static const char *save_id(const Library *L, const Game *g, const Host *H) {
+    static char id[2][32];
+    static int turn;
+    if (!lib_self_hosted(L, g)) return g->id;
+    char *out = id[turn++ & 1];
+    builtin_id(H, out, sizeof(id[0]));
+    return out;
+}
+
 bool lib_switch(Library *L, int idx, ProgressFn cb, char *err, size_t errn) {
     const char *why = lib_switch_blocker(L, idx);
     if (why) { snprintf(err, errn, "%s", why); return false; }
@@ -828,14 +1194,29 @@ bool lib_switch(Library *L, int idx, ProgressFn cb, char *err, size_t errn) {
     L->switch_note[0] = 0;
     L->switch_backed_up = false;
 
-    // 0. the incoming game's code: the host's own patches must not touch it, and it must carry the host's NPDM
-    if (!to->builtin) {
+    // A game switched into its own host (one added to HOME) or out of it again: the console's save for the
+    // title is the game's own and stays; Nintendo's patches are the ones the console applies to that title at
+    // launch, so SeedSwap's own come off its copy.
+    bool self = switch_own(L, idx);
+    if (self && !to->builtin && to->compat.state == COMPAT_ST_APPLIED) {
+        char e2[300];
+        if (!lib_compat_revert(L, idx, e2, sizeof(e2))) {
+            snprintf(err, errn, "SeedSwap's copy of Nintendo's patches couldn't be taken off this game: %s", e2);
+            app_log("ERROR %s", err);
+            return false;
+        }
+        app_log("%s: SeedSwap's copy of Nintendo's patches taken off (its own host patches it at launch)", to->id);
+    }
+
+    // 0. the incoming game's code: the host's own patches must not touch it
+    if (!to->builtin && !self) {
         char gdir[160], exefs[200];
-        snprintf(gdir, sizeof(gdir), SS_ROOT "/games/%s", to->id);
+        snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, to->id);
         snprintf(exefs, sizeof(exefs), "%s/exefs.nsp", gdir);
         int changes = 0;
         char e2[300] = "";
-        if (!hosts_patch_check(exefs, gdir, H->id, &changes, cb, e2, sizeof(e2))) {
+        if (H->id >> 56 == 0x04) {   // the console's Switch 1 patcher never runs for it
+        } else if (!hosts_patch_check(exefs, gdir, H->id, &changes, cb, e2, sizeof(e2))) {
             app_log("host patch check: %s", e2);
             snprintf(L->switch_note, sizeof(L->switch_note), "%s", e2);
         } else if (changes) {
@@ -844,15 +1225,22 @@ bool lib_switch(Library *L, int idx, ProgressFn cb, char *err, size_t errn) {
             app_log("ERROR %s", err);
             return false;
         }
-        if (!fit_host(L, L->host, to->id, exefs, cb, err, errn)) return false;
     }
+    if (!to->builtin && !klfs_park_own(H->dir, true, err, errn)) return false;
 
-    // 1. saves: back up, keep the outgoing game's slot, load the incoming game's slot
-    char backup[256], slot_from[256], slot_to[256], tmp[300];
-    if (!backup_save(L, backup, sizeof(backup), cb, err, errn)) return false;
-    L->switch_backed_up = true;
-    if (from) {
-        slot_path(L, from->id, slot_from, sizeof(slot_from));
+    // 1. saves: back up, keep the outgoing game's slot, load the incoming game's slot (not for the game's own
+    // host: both entries are the same game, with the same save)
+    char backup[256] = "", slot_from[256], slot_to[256], tmp[300];
+    if (self && !L->play_user_has_save) {
+        app_log("%s has no save for the play user yet: nothing to back up", H->hex);
+    } else {
+        if (!backup_save(L, backup, sizeof(backup), cb, err, errn)) return false;
+        L->switch_backed_up = true;
+    }
+    if (self) {
+        app_log("switch within %s's own host: its save stays", H->hex);
+    } else if (from) {
+        slot_path(L, save_id(L, from, H), slot_from, sizeof(slot_from));
         snprintf(tmp, sizeof(tmp), "%s.new", slot_from);
         vfs_rmtree(VFS_SD, tmp);
         int64_t done = 0;
@@ -862,10 +1250,10 @@ bool lib_switch(Library *L, int idx, ProgressFn cb, char *err, size_t errn) {
         vfs_rmtree(VFS_SD, slot_from);
         if (vfs_rename(VFS_SD, tmp, slot_from) != 0) { fail(err, errn, "store the outgoing save"); return false; }
     }
-    slot_path(L, to->id, slot_to, sizeof(slot_to));
+    slot_path(L, save_id(L, to, H), slot_to, sizeof(slot_to));
     bool dir = false;
     bool has_slot = vfs_stat(VFS_SD, slot_to, &dir, NULL) == 0 && dir;
-    if (!restore_save(L, to, has_slot ? slot_to : NULL, cb, err, errn)) {
+    if (!self && !restore_save(L, to, has_slot ? slot_to : NULL, cb, err, errn)) {
         char e2[160];
         restore_save(L, from, backup, cb, e2, sizeof(e2));
         return false;
@@ -874,12 +1262,12 @@ bool lib_switch(Library *L, int idx, ProgressFn cb, char *err, size_t errn) {
     // 2. files, with a journal in case the console stops half way
     char j[512];
     snprintf(j, sizeof(j), "from=%s\nto=%s\nbackup=%s\n", from ? from->id : "", to->id, backup);
-    write_text(VFS_SD, SS_ROOT "/journal.ini", j);
+    write_text(VFS_SD, JOURNAL_INI, j);
     static const char *FILES[] = {"exefs.nsp", "romfs.bin"};
     bool ok = true;
     if (from && !from->builtin) {
         char gdir[160];
-        snprintf(gdir, sizeof(gdir), SS_ROOT "/games/%s", from->id);
+        snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, from->id);
         mkdirs(VFS_SD, gdir);
         for (int i = 0; i < 2 && ok; i++) {
             char a[256], b[256];
@@ -892,28 +1280,50 @@ bool lib_switch(Library *L, int idx, ProgressFn cb, char *err, size_t errn) {
         mkdirs(VFS_SD, H->dir);
         for (int i = 0; i < 2 && ok; i++) {
             char a[256], b[256];
-            snprintf(a, sizeof(a), SS_ROOT "/games/%s/%s", to->id, FILES[i]);
+            snprintf(a, sizeof(a), "%s/%s/%s", GAMES_DIR, to->id, FILES[i]);
             snprintf(b, sizeof(b), "%s/%s", H->dir, FILES[i]);
             ok = vfs_rename(VFS_SD, a, b) == 0;
         }
     }
     if (!ok) { fail(err, errn, "move the game files (journal kept)"); return false; }
     snprintf(H->active_id, sizeof(H->active_id), "%s", to->id);
-    write_state(L);
-    vfs_delete(VFS_SD, SS_ROOT "/journal.ini");
+    write_state(L, 0);
+    vfs_delete(VFS_SD, JOURNAL_INI);
+    char klfs_note[200] = "";
+    if (to->builtin) {
+        host_undress(H);
+    } else {
+        char romfs[96];
+        host_dress(H);
+        snprintf(romfs, sizeof(romfs), "%s/romfs.bin", H->dir);
+        int files = klfs_level() < 3 ? klfs_romfs_files(romfs) : 0;   // from level 3 the image is the whole RomFS
+        if (files > KLFS_FILES_WARN) {
+            snprintf(klfs_note, sizeof(klfs_note), "This game has %d files, more than this kaiHEN may hold. If it "
+                     "starts without its data, it needs a newer kaiHEN.", files);
+            app_log("%s: %d files in romfs.bin (this kaiHEN's LayeredFS may not hold them)", to->id, files);
+        }
+    }
     prune_backups(L, 30);
     app_log("switch done: %s is active in %s", to->id, H->hex);
 
     // The incoming game gets Nintendo's patches now if it has not had its look yet. A failure here
     // does not undo the switch: the game is as playable as it was before.
-    if (!to->builtin && to->title_id && compat_patcher_present()) {
+    if (!to->builtin && !self && to->title_id && compat_patcher_present()) {
         char gdir[160], e2[300] = "", exefs[96];
         CompatInfo info;
-        snprintf(gdir, sizeof(gdir), SS_ROOT "/games/%s", to->id);
+        snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, to->id);
         snprintf(exefs, sizeof(exefs), "%s/exefs.nsp", H->dir);
         compat_load(exefs, gdir, &info);
-        if (info.state == COMPAT_ST_UNKNOWN || info.state == COMPAT_ST_PENDING) {
-            if (compat_run(exefs, gdir, to->title_id, true, &info, cb, e2, sizeof(e2))) {
+        bool code_was_on = false;
+        if ((info.state == COMPAT_ST_UNKNOWN || info.state == COMPAT_ST_PENDING) &&
+            !mods_code_off(H->dir, gdir, &code_was_on, e2, sizeof(e2))) {
+            snprintf(L->switch_note, sizeof(L->switch_note), "Nintendo's compatibility patches were not applied: %s", e2);
+        } else if (info.state == COMPAT_ST_UNKNOWN || info.state == COMPAT_ST_PENDING) {
+            bool ran = compat_run(exefs, gdir, to->title_id, true, &info, cb, e2, sizeof(e2));
+            char e3[300] = "";
+            if (!mods_code_on(H->dir, gdir, to->title_id, e3, sizeof(e3)))
+                app_log("ERROR mods: the code mods could not be put back after Nintendo's patches: %s", e3);
+            if (ran) {
                 if (info.state == COMPAT_ST_APPLIED)
                     snprintf(L->switch_note, sizeof(L->switch_note),
                              "Nintendo's compatibility patches were applied to it (%d instruction%s).", info.changes,
@@ -923,6 +1333,9 @@ bool lib_switch(Library *L, int idx, ProgressFn cb, char *err, size_t errn) {
             }
         }
     }
+    if (klfs_note[0] && strlen(L->switch_note) + strlen(klfs_note) + 2 < sizeof(L->switch_note))
+        snprintf(L->switch_note + strlen(L->switch_note), sizeof(L->switch_note) - strlen(L->switch_note), "%s%s",
+                 L->switch_note[0] ? " " : "", klfs_note);
     return true;
 }
 
@@ -932,7 +1345,7 @@ void lib_set_host(Library *L, int host) {
     if (host < 0 || host >= L->hs.count || (host == L->host && L->host_chosen)) return;
     L->host = host;
     L->host_chosen = true;
-    write_state(L);
+    write_state(L, 0);
     app_log("showing host %s (%s)", L->hs.list[host].hex, L->hs.list[host].name);
     lib_load(L);
 }
@@ -945,7 +1358,13 @@ int lib_host_candidates(const Library *L, AppEntry *out, int max) {
     for (int i = 0; i < n && k < max; i++) {
         uint64_t id = all[i].id;
         unsigned ns = (unsigned)(id >> 56);
-        if (hosts_find(&L->hs, id) >= 0 || (ns != 0x01 && ns != 0x04) || (id & 0xfff)) continue;
+        if (hosts_find(&L->hs, id) >= 0 || (ns != 0x01 && ns != 0x04) || (id & 0xfff)) continue;  // applications only
+        if (L->hs.klfs_on && !klfs_serves(id)) continue;   // a Switch 1 game under kaiHEN 20261128
+        // Switch 1 and Switch 2 titles are both offered, but a game only ever goes into a host of its
+        // own kind (switch_blocker): a 0x01 host gives its game the Switch 1 compatibility layer, a
+        // 0x04 host runs its game natively and so can only hold a Switch 2 game. A 0x01 title the
+        // console calls Switch 2 is left out. A 0x04 ID is Switch 2 by itself: the console's platform
+        // value didn't say so for Pokopia (2026-11-26), so it is only logged.
         if (ns == 0x04) {
             snprintf(s2 + strlen(s2), sizeof(s2) - strlen(s2), " %016llx=%d", (unsigned long long)id, all[i].platform);
         } else if (all[i].platform > 0) {
@@ -969,31 +1388,51 @@ int lib_host_candidates(const Library *L, AppEntry *out, int max) {
 }
 
 bool lib_host_add(Library *L, uint64_t id, const char *name, char *err, size_t errn) {
-    if (!L->hs.ini || !L->hs.spare_count) {
-        snprintf(err, errn, "The install image has no free host slot. Build one with more slots on the PC "
-                 "(build_host_image.py).");
-        return false;
-    }
+    char hex[17], path[96], ini[160];
     if (hosts_find(&L->hs, id) >= 0) {
         snprintf(err, errn, "That game is a host already.");
         return false;
     }
-    char stamp[24], backup[96], hex[17], path[96], ini[160];
-    plat_now(stamp, sizeof(stamp), true);
-    snprintf(backup, sizeof(backup), SS_ROOT "/install-backups/%s", stamp);
-    if (!hostimg_retitle(INSTALL_DIR, L->hs.spares[0], id, backup, err, errn)) {
-        app_log("ERROR add host %016llx: %s", (unsigned long long)id, err);
+    if (!klfs_covers(id)) {
+        snprintf(err, errn, "Only an installed game can be a host.");
+        return false;
+    }
+    // the list was empty, with Seedsow as the one host: it stays a host when it is in use
+    if (!L->hs.ini && (L->hs.list[0].user_save || L->hs.list[0].overlay_present)) klfs_hosts_add(SEEDSOW_TITLE);
+    if (L->hs.count >= HOSTS_MAX || !klfs_hosts_add(id)) {
+        snprintf(err, errn, "The host could not be added to %s.", KLFS_HOSTS_INI);
         return false;
     }
     hosts_hex(id, hex);
-    snprintf(path, sizeof(path), HOSTS_DIR "/%s", hex);
+    snprintf(path, sizeof(path), "%s/%s", HOSTS_DIR, hex);
     mkdirs(VFS_SD, path);
-    snprintf(path, sizeof(path), HOSTS_DIR "/%s/host.ini", hex);
-    snprintf(ini, sizeof(ini), "name=%s\n", name && name[0] ? name : hex);
-    write_text(VFS_SD, path, ini);
+    // no name from the console: none kept, so a later start can still ask for it (hosts.c host_name)
+    if (name && name[0] && strcasecmp(name, hex)) {
+        snprintf(path, sizeof(path), "%s/%s/host.ini", HOSTS_DIR, hex);
+        snprintf(ini, sizeof(ini), "name=%s\n", name);
+        write_text(VFS_SD, path, ini);
+    }
     app_log("host added: %s (%s)", hex, name ? name : "");
     lib_load(L);
     int i = hosts_find(&L->hs, id);
     if (i >= 0) lib_set_host(L, i);
+    return true;
+}
+
+bool lib_host_remove(Library *L, uint64_t id, char *err, size_t errn) {
+    lib_load(L);   // what its folder holds now
+    int i = hosts_find(&L->hs, id);
+    if (i < 0) return true;
+    if (L->hs.list[i].overlay_present) {
+        snprintf(err, errn, "A game is in %s. Switch that host back to itself first.", L->hs.list[i].name);
+        return false;
+    }
+    if (!klfs_hosts_remove(id)) {
+        snprintf(err, errn, "The host could not be taken off %s.", KLFS_HOSTS_INI);
+        return false;
+    }
+    app_log("host removed: %s (%s)", L->hs.list[i].hex, L->hs.list[i].name);
+    lib_load(L);
+    write_state(L, id);
     return true;
 }

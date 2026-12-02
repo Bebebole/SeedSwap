@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "crypto.h"
+#include "wb.h"
 
 #define CHUNK (4u * 1024 * 1024)
 #define NODE 0x4000u
@@ -27,6 +28,8 @@ static bool fail(char *err, size_t errn, const char *text) {
     return false;
 }
 
+// A base or program section: AES-CTR (3), or stored in clear (1) as in plaintext Switch 2 dumps,
+// whose NCAs pkg.c already reads. Patch sections (BKTR, 4) are looked up as they are.
 static bool plain_or_ctr_section(Nca *n, int fs_type, NcaSection *s) {
     return nca_section(n, fs_type, 3, s) || nca_section(n, fs_type, 1, s);
 }
@@ -138,6 +141,10 @@ bool host_npdm_valid(const uint8_t *npdm, size_t n) {
 
 bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size_t game_size, uint8_t **out, char *err,
                 size_t errn) {
+    // A second look at an NPDM already checked where it was read (hosts_npdm -> npdm_host_ok: a
+    // Switch 1 host's ACID signature, a Switch 2 host's code data under the key its own ACID carries).
+    // Nintendo's RSA-3072 ACID key is not known here, so a Switch 2 NPDM's signature cannot be checked
+    // at all and its shape is as far as this gets; the console's Loader checks the ACID at launch.
     if (!host_npdm_valid(host, host_size) && !npdm_acid_signed(host, host_size) &&
         npdm_acid_key_bits(host, host_size) != 3072)
         return fail(err, errn, "The host's NPDM SeedSwap found is not signed by Nintendo.");
@@ -151,13 +158,31 @@ bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size
     return true;
 }
 
-typedef struct {
-    const char *name;
-    const uint8_t *data;
-    size_t size;
-} ImageFile;
+static int cmp_file(const void *a, const void *b) { return strcmp(((const StagePfsFile *)a)->name, ((const StagePfsFile *)b)->name); }
 
-static int cmp_file(const void *a, const void *b) { return strcmp(((const ImageFile *)a)->name, ((const ImageFile *)b)->name); }
+size_t stage_pfs0_header(StagePfsFile *f, int n, uint8_t *out) {
+    qsort(f, (size_t)n, sizeof(f[0]), cmp_file);
+    size_t names = 0;
+    for (int i = 0; i < n; i++) names += strlen(f[i].name) + 1;
+    size_t header = 16 + 0x18 * (size_t)n + names;
+    if (!out) return header;
+    memset(out, 0, header);
+    memcpy(out, "PFS0", 4);
+    wr32(out + 4, (uint32_t)n);
+    wr32(out + 8, (uint32_t)names);
+    size_t name_at = 0;
+    uint64_t at = 0;
+    for (int i = 0; i < n; i++) {
+        uint8_t *r = out + 16 + 0x18 * i;
+        wr64(r, at);
+        wr64(r + 8, f[i].size);
+        wr32(r + 16, (uint32_t)name_at);
+        memcpy(out + 16 + 0x18 * n + name_at, f[i].name, strlen(f[i].name) + 1);
+        name_at += strlen(f[i].name) + 1;
+        at += f[i].size;
+    }
+    return header;
+}
 
 size_t stage_image_size(size_t unpadded) {
     if (unpadded <= STAGE_EXEFS_PAD) return STAGE_EXEFS_PAD;
@@ -167,17 +192,12 @@ size_t stage_image_size(size_t unpadded) {
 
 bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, uint8_t **image, size_t *unpadded,
                  char *err, size_t errn) {
-    ImageFile f[STAGE_MAX_FILES + 1];
+    StagePfsFile f[STAGE_MAX_FILES + 1];
     int n = 0;
-    for (int i = 0; i < x->count; i++) f[n++] = (ImageFile){x->files[i].name, x->files[i].data, x->files[i].size};
-    f[n++] = (ImageFile){"main.npdm", npdm, npdm_size};
-    qsort(f, (size_t)n, sizeof(f[0]), cmp_file);
-    size_t names = 0, data = 0;
-    for (int i = 0; i < n; i++) {
-        names += strlen(f[i].name) + 1;
-        data += f[i].size;
-    }
-    size_t header = 16 + 0x18 * (size_t)n + names, total = header + data;
+    for (int i = 0; i < x->count; i++) f[n++] = (StagePfsFile){x->files[i].name, x->files[i].data, x->files[i].size};
+    f[n++] = (StagePfsFile){"main.npdm", npdm, npdm_size};
+    size_t header = stage_pfs0_header(f, n, NULL), total = header;
+    for (int i = 0; i < n; i++) total += f[i].size;
     if (total > STAGE_EXEFS_MAX) {
         snprintf(err, errn, "The game's code is %zu bytes, more than the %u MiB a SeedSwap game image can hold.", total,
                  (unsigned)(STAGE_EXEFS_MAX >> 20));
@@ -185,18 +205,10 @@ bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, uin
     }
     uint8_t *img = calloc(1, stage_image_size(total));
     if (!img) return fail(err, errn, "Not enough memory.");
-    memcpy(img, "PFS0", 4);
-    wr32(img + 4, (uint32_t)n);
-    wr32(img + 8, (uint32_t)names);
-    size_t name_at = 0, at = 0;
+    stage_pfs0_header(f, n, img);
+    size_t at = header;
     for (int i = 0; i < n; i++) {
-        uint8_t *r = img + 16 + 0x18 * i;
-        wr64(r, at);
-        wr64(r + 8, f[i].size);
-        wr32(r + 16, (uint32_t)name_at);
-        memcpy(img + 16 + 0x18 * n + name_at, f[i].name, strlen(f[i].name) + 1);
-        name_at += strlen(f[i].name) + 1;
-        memcpy(img + header + at, f[i].data, f[i].size);
+        memcpy(img + at, f[i].data, f[i].size);
         at += f[i].size;
     }
     *image = img;
@@ -209,7 +221,7 @@ bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, uin
 typedef struct {
     const uint8_t *aci, *acid;
     uint32_t aci_size, acid_size;
-    uint32_t acid_hdr;
+    uint32_t acid_hdr;   // where the ACID header starts: 0x200 (Switch 1, RSA-2048), 0x300 (Switch 2, RSA-3072)
     const uint8_t *data;
     size_t size;
 } Npdm;
@@ -234,6 +246,75 @@ static const uint8_t *region(const uint8_t *block, uint32_t block_size, uint32_t
     if ((uint64_t)off + sz > block_size) { *size = 0; return block; }
     *size = sz;
     return block + off;
+}
+
+// A kernel capability word's type: the number of low one bits (32 = an empty word, skipped).
+static int cap_id(uint32_t v) {
+    int k = 0;
+    while (k < 32 && (v >> k & 1)) k++;
+    return k;
+}
+
+int npdm_fit_acid(uint8_t *npdm, size_t n, char *note, size_t noten) {
+    note[0] = 0;
+    Npdm x;
+    if (!npdm_open(npdm, n, &x)) return -1;
+    uint8_t *aci = npdm + (x.aci - npdm);
+    uint32_t koff = rd32(aci + 0x30), kn = rd32(aci + 0x34), dn;
+    const uint8_t *dk = region(x.acid, x.acid_size, x.acid_hdr + 0x30, &dn);
+    if ((uint64_t)koff + kn > x.aci_size) return -1;
+    uint8_t *k = aci + koff;
+    int changed = 0;
+    for (uint32_t i = 0; i + 4 <= kn; i += 4) {
+        uint32_t v = rd32(k + i), want = v;
+        int id = cap_id(v);
+        if (id < 13 || id > 16) continue;   // application type, kernel version, handle table, debug flags
+        uint32_t r = 0;
+        bool found = false;
+        for (uint32_t j = 0; !found && j + 4 <= dn; j += 4)
+            if (cap_id(rd32(dk + j)) == id) found = true, r = rd32(dk + j);
+        if (!found) want = 0xFFFFFFFFu;   // the ACID has none: the word goes (an empty word is skipped)
+        else if (id == 13 || id == 14) want = r;   // must equal
+        else if (id == 15) {   // the handle table no larger than the ACID's
+            uint32_t size = (v >> 16) & 0x3ff, limit = (r >> 16) & 0x3ff;
+            if (size > limit) want = (v & ~(0x3ffu << 16)) | limit << 16;
+        } else {   // debug flags: a subset of the ACID's, at most one
+            uint32_t flags = (v >> 17) & 7 & (r >> 17) & 7;
+            flags &= (uint32_t)-(int32_t)flags;   // the lowest one
+            want = 0xFFFFu | flags << 17;
+        }
+        if (want == v) continue;
+        char item[64];
+        if (id == 14 && want != 0xFFFFFFFFu)
+            snprintf(item, sizeof(item), "kernel version %u.%u to %u.%u", v >> 19, (v >> 15) & 0xf, want >> 19,
+                     (want >> 15) & 0xf);
+        else
+            snprintf(item, sizeof(item), "%s %s", id == 13 ? "program type" : id == 14 ? "kernel version"
+                     : id == 15 ? "handle table" : "debug flags", want == 0xFFFFFFFFu ? "removed" : "lowered");
+        size_t at = strlen(note);
+        snprintf(note + at, noten - at, "%s%s", at ? ", " : "", item);
+        wr32(k + i, want);
+        changed++;
+    }
+    return changed;
+}
+
+// The ACI0's file-system access header: u8 version, u64 flags at +4, then offset/size pairs (from its start) of
+// the content-owner info (+0xc) and the save-data-owner info (+0x14). The latter is a u32 count, one access byte
+// per owner, padding to 4, then the owners' IDs.
+int npdm_save_owners(const uint8_t *npdm, size_t n, uint64_t *out, int max) {
+    Npdm x;
+    if (!npdm_open(npdm, n, &x)) return -1;
+    uint32_t fn;
+    const uint8_t *f = region(x.aci, x.aci_size, 0x20, &fn);
+    if (fn < 0x1c) return fn ? -1 : 0;
+    uint32_t so = rd32(f + 0x14), ss = rd32(f + 0x18);
+    if (!ss) return 0;
+    if (ss < 4 || (uint64_t)so + ss > fn) return -1;
+    uint32_t count = rd32(f + so), ids = 4 + ((count + 3) & ~3u);
+    if (count > 256 || (uint64_t)ids + 8ull * count > ss) return -1;
+    for (uint32_t i = 0; i < count && (int)i < max; i++) out[i] = rd64(f + so + ids + 8 * i);
+    return (int)count;
 }
 
 static uint64_t fs_flags(const uint8_t *block, uint32_t block_size, uint32_t at) {
@@ -459,6 +540,11 @@ typedef struct {
     uint64_t pk_off, pk_size;
     uint8_t pk_hdr[16];
     VfsFile *pk_file;           // the data level as staged on the SD card, while it is unpacked
+    // the data level's hash table, for the blocks unpack reads back from the card
+    const uint8_t *table;
+    uint64_t table_size, data_size;
+    size_t block;
+    uint8_t *seen;              // blocks already checked on the card
     char *err;
     size_t errn;
 } Romfs;
@@ -699,6 +785,11 @@ static int cmp_extent(const void *a, const void *b) {
     return x->phys < y->phys ? -1 : x->phys > y->phys ? 1 : 0;
 }
 
+static int cmp_virt(const void *a, const void *b) {
+    const Extent *x = a, *y = b;
+    return x->virt < y->virt ? -1 : x->virt > y->virt ? 1 : 0;
+}
+
 static bool extent_read(Romfs *r, const Extent *e, uint64_t skip, uint8_t *buf, size_t n) {
     if (e->src == 0 && e->sparse)
         return nca_read_ctr_at(r->base, e->pos + skip, r->bs.start + e->phys + skip, buf, n, e->upper);
@@ -746,6 +837,60 @@ static bool tick(Progress *p, uint64_t add, const char *phase, uint64_t of_done,
     char text[160];
     snprintf(text, sizeof(text), "%s: %.2f of %.2f GB", phase, (double)of_done / 1e9, (double)of_total / 1e9);
     return p->cb(p->total ? (float)((double)p->done / (double)p->total) : -1.0f, text);
+}
+
+static void mark(uint8_t *bits, uint64_t i) { bits[i >> 3] |= (uint8_t)(1u << (i & 7)); }
+static bool marked(const uint8_t *bits, uint64_t i) { return bits[i >> 3] >> (i & 7) & 1; }
+
+// The whole blocks of the data level inside [p, p + k) (the data at b) checked against the hash table; a block the
+// piece covers only in part is marked in `later`, to be read back from the card once everything is written.
+static bool piece_ok(const uint8_t *table, uint64_t table_size, uint64_t data_size, size_t block, uint64_t p,
+                     const uint8_t *b, size_t k, uint8_t *later) {
+    uint64_t q = p + k, nblocks = (data_size + block - 1) / block;
+    if (p % block) mark(later, p / block);
+    if (q % block && q != data_size) mark(later, q / block);
+    uint64_t b0 = (p + block - 1) / block, b1 = q == data_size ? nblocks : q / block;
+    if (b1 <= b0) return true;
+    uint64_t s = b0 * block, e = b1 * block < data_size ? b1 * block : data_size;
+    return blocks_ok(table, table_size, b0, b + (s - p), (size_t)(e - s), block);
+}
+
+// The marked blocks of the staged data level read back from the card (runs of them at once) and checked against the
+// hash table. header: the data starts with a RomFS header (it is not packed).
+static bool card_blocks(VfsFile *f, const uint8_t *table, uint64_t table_size, uint64_t data_size, size_t block,
+                        const uint8_t *marks, uint8_t *buf, bool header, Progress *pr, RomfsResult *out, bool patched,
+                        char *err, size_t errn) {
+    uint64_t nblocks = (data_size + block - 1) / block, per = CHUNK / block, count = 0, checked = 0;
+    for (uint64_t i = 0; i < nblocks; i++) count += marked(marks, i);
+    uint64_t bytes = count * block;
+    pr->total += bytes;
+    for (uint64_t i = 0; i < nblocks;) {
+        if (!marked(marks, i)) {
+            i++;
+            continue;
+        }
+        uint64_t j = i + 1;
+        while (j < nblocks && j - i < per && marked(marks, j)) j++;
+        uint64_t at = i * block, end = j * block < data_size ? j * block : data_size;
+        size_t k = (size_t)(end - at), got = 0;
+        if (vfs_read(f, (int64_t)at, buf, k, &got) != 0 || got != k) {
+            snprintf(err, errn, "Reading the game data back from the SD card failed (%s).", vfs_last_error());
+            return false;
+        }
+        if (at == 0 && header && (k < 8 || rd64(buf) != 0x50))
+            return fail(err, errn, "The game data does not start with a RomFS header.");
+        if (!blocks_ok(table, table_size, i, buf, k, block)) {
+            snprintf(err, errn, "The game data read back from the SD card fails its checksum near %.2f GB: %s",
+                     (double)at / 1e9, patched ? "the update does not fit this base game, or a dump or the SD card is damaged."
+                                               : "the dump or the SD card is damaged.");
+            return false;
+        }
+        out->card_checked += k;
+        checked += k;
+        i = j;
+        if (!tick(pr, k, "Checking the SD card", checked, bytes)) return fail(err, errn, "Stopped.");
+    }
+    return true;
 }
 
 // ---- the compression layer
@@ -828,18 +973,47 @@ static bool packed_rows(Romfs *r, uint8_t **rows, uint32_t *count, uint64_t *end
     return true;
 }
 
-// The packed data level (staged at r->pk_file, checked against the hash tree) unpacked into `path`, then read back
-// against the SHA-256 taken while it was written.
+// The whole blocks of a window read from the staged data level, each checked once against the hash table (what
+// unpack reads from the card is what was checked in memory before it was written).
+static bool window_ok(Romfs *r, uint64_t win, const uint8_t *data, uint64_t n) {
+    uint64_t end = win + n, nblocks = (r->data_size + r->block - 1) / r->block;
+    uint64_t i = (win + r->block - 1) / r->block, b1 = end >= r->data_size ? nblocks : end / r->block;
+    while (i < b1) {
+        if (marked(r->seen, i)) {
+            i++;
+            continue;
+        }
+        uint64_t j = i + 1;
+        while (j < b1 && !marked(r->seen, j)) j++;
+        uint64_t s = i * r->block, e = j * r->block < r->data_size ? j * r->block : r->data_size;
+        if (!blocks_ok(r->table, r->table_size, i, data + (s - win), (size_t)(e - s), r->block)) return false;
+        for (uint64_t x = i; x < j; x++) mark(r->seen, x);
+        i = j;
+    }
+    return true;
+}
+
+// What unpack holds goes out at *written; the first piece must start with a RomFS header (1 if it does not, -1 when
+// a write failed).
+static int unpack_put(Wb *w, const uint8_t *ob, size_t held, uint64_t *written) {
+    if (*written == 0 && (held < 8 || rd64(ob) != 0x50)) return 1;
+    if (held && !wb_put(w, *written, held)) return -1;
+    *written += held;
+    return 0;
+}
+
+// The packed data level (staged at r->pk_file, checked against the hash tree) unpacked into `path`: written behind,
+// its SHA-256 taken in memory, then samples of it read back from the card.
 static bool unpack(Romfs *r, const char *path, Progress *pr, RomfsResult *out) {
-    uint8_t *rows = NULL, *in = NULL, *outb = NULL;
+    uint8_t *rows = NULL, *in = NULL;
     uint32_t count = 0;
     uint64_t end = 0;
     VfsFile *f = NULL;
+    Wb *w = NULL;
     bool ok = false, created = false;
     if (!packed_rows(r, &rows, &count, &end)) return false;
     in = malloc(CHUNK);
-    outb = malloc(CHUNK);
-    if (!in || !outb) {
+    if (!in) {
         fail(r->err, r->errn, "Not enough memory.");
         goto done;
     }
@@ -849,7 +1023,7 @@ static bool unpack(Romfs *r, const char *path, Progress *pr, RomfsResult *out) {
                  "free.", (double)end / 1e9, (double)free_now / 1e9);
         goto done;
     }
-    pr->total = pr->done + 2 * end;
+    pr->total = pr->done + end;
     vfs_delete(VFS_SD, path);
     if (vfs_create(VFS_SD, path, (int64_t)end) != 0) {
         snprintf(r->err, r->errn, "SeedSwap could not create a %.2f GB file on the SD card (%s).", (double)end / 1e9,
@@ -862,10 +1036,17 @@ static bool unpack(Romfs *r, const char *path, Progress *pr, RomfsResult *out) {
         snprintf(r->err, r->errn, "SeedSwap could not open %s for writing (%s).", path, vfs_last_error());
         goto done;
     }
+    if (!(w = wb_start(wb_vfs_write, f, vfs_last_error, CHUNK))) {
+        fail(r->err, r->errn, "Not enough memory.");
+        goto done;
+    }
+    wb_sample(w, WB_SPOT_EVERY, WB_SPOT_LEN);
+    uint64_t t0 = plat_ms();
     FastSha256 whole;
     fsha256_init(&whole);
     uint64_t win = 0, win_n = 0, written = 0;
-    size_t held = 0;   // bytes in outb, to be written at `written`
+    size_t held = 0;   // bytes in ob, to be written at `written`
+    uint8_t *ob = wb_buf(w);
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = rows + PACK_ROW * (size_t)i;
         uint64_t v = rd64(e), p = rd64(e + 8), next = i + 1 < count ? rd64(e + PACK_ROW) : end;
@@ -874,23 +1055,28 @@ static bool unpack(Romfs *r, const char *path, Progress *pr, RomfsResult *out) {
             // this row, a piece at a time (an LZ4 block is one piece: it is at most CHUNK unpacked)
             size_t k = next - v - at < CHUNK ? (size_t)(next - v - at) : CHUNK;
             if (CHUNK - held < k) {
-                if (vfs_write(f, (int64_t)written, outb, held) != 0) {
-                    snprintf(r->err, r->errn, "Writing to the SD card failed (%s).", vfs_last_error());
-                    goto done;
-                }
-                written += held;
+                int put = unpack_put(w, ob, held, &written);
+                if (put > 0) goto no_header;
+                if (put < 0) goto write_failed;
                 held = 0;
+                ob = wb_buf(w);
             }
-            uint8_t *dst = outb + held;
+            uint8_t *dst = ob + held;
             if (type == PACK_ZEROS) memset(dst, 0, k);
             else {
                 uint64_t from = type == PACK_LZ4 ? p : p + at, n = type == PACK_LZ4 ? rd32(e + 0x14) : k;
                 if (from < win || from + n > win + win_n) {
-                    win = from;
-                    win_n = r->pk_off - from < CHUNK ? r->pk_off - from : CHUNK;
+                    win = from / r->block * r->block;   // windows on block boundaries: every block in one is whole
+                    if (from + n > win + CHUNK) win = from;
+                    win_n = r->pk_off - win < CHUNK ? r->pk_off - win : CHUNK;
                     if (!packed_meta_read(r, win, in, (size_t)win_n)) {
                         snprintf(r->err, r->errn, "Reading the staged game data back from the SD card failed (%s).",
                                  vfs_last_error());
+                        goto done;
+                    }
+                    if (!window_ok(r, win, in, win_n)) {
+                        snprintf(r->err, r->errn, "The game data read back from the SD card fails its checksum near "
+                                 "%.2f GB: the SD card is damaged.", (double)win / 1e9);
                         goto done;
                     }
                 }
@@ -911,56 +1097,48 @@ static bool unpack(Romfs *r, const char *path, Progress *pr, RomfsResult *out) {
             }
         }
     }
-    if (held && vfs_write(f, (int64_t)written, outb, held) != 0) {
-        snprintf(r->err, r->errn, "Writing to the SD card failed (%s).", vfs_last_error());
-        goto done;
-    }
-    if (vfs_flush(f) != 0) {
-        snprintf(r->err, r->errn, "Writing to the SD card failed (%s).", vfs_last_error());
-        goto done;
-    }
+    int put = unpack_put(w, ob, held, &written);
+    if (put > 0) goto no_header;
+    if (put < 0 || !wb_finish(w) || vfs_flush(f) != 0) goto write_failed;
     vfs_close(f);
+    f = NULL;
     fsha256_final(&whole, out->sha256);
+    out->sha_known = true;
+    out->ms += plat_ms() - t0;
+    out->wait_ms += wb_wait_ms(w);
 
-    // read back: the whole file's SHA-256 must be the one taken while writing
+    // the card: the size, then the samples taken while writing
     f = vfs_open(VFS_SD, path, false);
     if (!f || vfs_size(f) != (int64_t)end) {
         fail(r->err, r->errn, "The game data file on the SD card does not have the size it was written with.");
         goto done;
     }
-    FastSha256 back;
-    fsha256_init(&back);
-    for (uint64_t at = 0; at < end;) {
-        size_t k = end - at < CHUNK ? (size_t)(end - at) : CHUNK, got = 0;
-        if (vfs_read(f, (int64_t)at, outb, k, &got) != 0 || got != k) {
-            snprintf(r->err, r->errn, "Reading the game data back from the SD card failed (%s).", vfs_last_error());
-            goto done;
-        }
-        if (at == 0 && (k < 8 || rd64(outb) != 0x50)) {
-            fail(r->err, r->errn, "The unpacked game data does not start with a RomFS header.");
-            goto done;
-        }
-        fsha256_update(&back, outb, k);
-        at += k;
-        if (!tick(pr, k, "Checking what was written", at, end)) {
-            fail(r->err, r->errn, "Stopped.");
-            goto done;
-        }
-    }
-    uint8_t digest[32];
-    fsha256_final(&back, digest);
-    if (memcmp(digest, out->sha256, 32)) {
-        fail(r->err, r->errn, "The game data read back from the SD card is not what was written: the SD card is damaged.");
+    uint64_t bad = 0;
+    int c = wb_check(w, wb_vfs_read, f, &bad);
+    if (c < 0) {
+        snprintf(r->err, r->errn, "Reading the game data back from the SD card failed (%s).", vfs_last_error());
         goto done;
     }
+    if (c > 0) {
+        snprintf(r->err, r->errn, "The game data read back from the SD card is not what was written (near %.2f GB): the "
+                 "SD card is damaged.", (double)bad / 1e9);
+        goto done;
+    }
+    out->card_checked += (uint64_t)wb_samples(w) * WB_SPOT_LEN;
     out->size = end;
     ok = true;
+    goto done;
+no_header:
+    fail(r->err, r->errn, "The unpacked game data does not start with a RomFS header.");
+    goto done;
+write_failed:
+    snprintf(r->err, r->errn, "Writing to the SD card failed (%s).", wb_failed(w) ? wb_error(w) : vfs_last_error());
 done:
+    wb_free(w);
     if (f) vfs_close(f);
     if (!ok && created) vfs_delete(VFS_SD, path);
     free(rows);
     free(in);
-    free(outb);
     return ok;
 }
 
@@ -988,8 +1166,9 @@ bool stage_romfs_size(Nca *base, Nca *patch, uint64_t *size, char *err, size_t e
 bool stage_romfs(Nca *base, Nca *patch, const char *path, ProgressFn cb, RomfsResult *out, char *err, size_t errn) {
     memset(out, 0, sizeof(*out));
     Romfs r = {.base = base, .patch = patch, .err = err, .errn = errn};
-    uint8_t *hashes = NULL, *buf = NULL;
+    uint8_t *hashes = NULL, *buf = NULL, *marks = NULL;
     VfsFile *f = NULL;
+    Wb *w = NULL;
     bool ok = false, created = false;
     char packed[300] = "";
     const char *staged = path;   // where the data level goes: romfs.bin, or beside it while it is packed
@@ -1004,17 +1183,27 @@ bool stage_romfs(Nca *base, Nca *patch, const char *path, ProgressFn cb, RomfsRe
         goto done;
     }
     uint64_t data_off = r.off[d], data_size = r.size[d], hash_end = data_off;
+    size_t block = (size_t)1 << r.log2[d];
+    if (block > CHUNK) {
+        fail(err, errn, "The game data uses blocks larger than SeedSwap reads at once.");
+        goto done;
+    }
+    uint64_t nblocks = (data_size + block - 1) / block;
     out->size = data_size;
     out->levels = r.levels;
     out->patched = patch != NULL;
     hashes = malloc(hash_end ? (size_t)hash_end : 1);
     buf = malloc(CHUNK);
-    if (!hashes || !buf) {
+    marks = calloc((size_t)(nblocks / 8 + 1), 1);
+    if (!hashes || !buf || !marks) {
         fail(err, errn, "Not enough memory.");
         goto done;
     }
-    qsort(r.ext, r.next, sizeof(Extent), cmp_extent);
-    Progress pr = {.cb = cb, .total = hash_end + 2 * data_size + (r.packed ? 2 * data_size : 0)};
+    // compressed dumps (.nsz, .xcz) in the order the data lies in them (each unpacks front to back); the others in
+    // the game data's own order: romfs.bin is then written front to back and its SHA-256 taken on the way
+    bool compressed = base->ncz || (patch && patch->ncz);
+    qsort(r.ext, r.next, sizeof(Extent), compressed ? cmp_extent : cmp_virt);
+    Progress pr = {.cb = cb, .total = hash_end + data_size + (r.packed ? data_size : 0)};
 
     // 1. the hash levels, checked against the master hash before anything is written
     for (size_t i = 0; i < r.next; i++) {
@@ -1053,7 +1242,8 @@ bool stage_romfs(Nca *base, Nca *patch, const char *path, ProgressFn cb, RomfsRe
     const uint8_t *table = hashes + r.off[d - 1];
     uint64_t table_size = r.size[d - 1];
 
-    // 2. the data, in the order it lies in the dumps, each piece written where it belongs
+    // 2. the data, each piece checked in memory against the hash table and written where it belongs by the writer
+    // thread while the next piece is read
     vfs_delete(VFS_SD, staged);
     if (vfs_create(VFS_SD, staged, (int64_t)data_size) != 0) {
         snprintf(err, errn, "SeedSwap could not create a %.2f GB file on the SD card (%s).", (double)data_size / 1e9,
@@ -1066,20 +1256,40 @@ bool stage_romfs(Nca *base, Nca *patch, const char *path, ProgressFn cb, RomfsRe
         snprintf(err, errn, "SeedSwap could not open %s for writing (%s).", staged, vfs_last_error());
         goto done;
     }
-    uint64_t copied = 0;
+    if (!(w = wb_start(wb_vfs_write, f, vfs_last_error, CHUNK))) {
+        fail(err, errn, "Not enough memory.");
+        goto done;
+    }
+    out->threaded = wb_threaded(w);
+    uint64_t t0 = plat_ms(), copied = 0, sha_next = 0;
+    FastSha256 whole;
+    fsha256_init(&whole);
     for (size_t i = 0; i < r.next; i++) {
         const Extent *e = &r.ext[i];
         uint64_t from = e->virt < data_off ? data_off : e->virt;
         uint64_t to = e->virt + e->len < data_off + data_size ? e->virt + e->len : data_off + data_size;
         if (from >= to) continue;
         for (uint64_t at = from; at < to;) {
-            size_t k = to - at < CHUNK ? (size_t)(to - at) : CHUNK;
-            if (!extent_read(&r, e, at - e->virt, buf, k)) {
+            uint64_t p = at - data_off;
+            size_t k = CHUNK - (size_t)(p % block);   // pieces end on block boundaries where they can
+            if (to - at < k) k = (size_t)(to - at);
+            uint8_t *b = wb_buf(w);
+            if (!extent_read(&r, e, at - e->virt, b, k)) {
                 fail(err, errn, "The game data could not be read; the dump is cut short or damaged.");
                 goto done;
             }
-            if (vfs_write(f, (int64_t)(at - data_off), buf, k) != 0) {
-                snprintf(err, errn, "Writing to the SD card failed (%s).", vfs_last_error());
+            if (!piece_ok(table, table_size, data_size, block, p, b, k, marks)) {
+                snprintf(err, errn, "The game data fails its checksum near %.2f GB: %s", (double)p / 1e9,
+                         patch ? "the update does not fit this base game, or one of the two files is damaged."
+                               : "the dump is damaged. Dump or download it again.");
+                goto done;
+            }
+            if (p == sha_next) {   // the whole file's SHA-256, while the pieces come in order
+                fsha256_update(&whole, b, k);
+                sha_next += k;
+            } else sha_next = UINT64_MAX;
+            if (!wb_put(w, p, k)) {
+                snprintf(err, errn, "Writing to the SD card failed (%s).", wb_error(w));
                 goto done;
             }
             if (e->src == 0) out->from_base += k;
@@ -1092,55 +1302,51 @@ bool stage_romfs(Nca *base, Nca *patch, const char *path, ProgressFn cb, RomfsRe
             }
         }
     }
-    if (vfs_flush(f) != 0) {
-        snprintf(err, errn, "Writing to the SD card failed (%s).", vfs_last_error());
+    if (!wb_finish(w) || vfs_flush(f) != 0) {
+        snprintf(err, errn, "Writing to the SD card failed (%s).", wb_failed(w) ? wb_error(w) : vfs_last_error());
         goto done;
     }
     vfs_close(f);
+    f = NULL;
+    out->ms = plat_ms() - t0;
+    out->wait_ms = wb_wait_ms(w);
+    if (!r.packed && sha_next == data_size) {
+        fsha256_final(&whole, out->sha256);
+        out->sha_known = true;
+    }
 
-    // 3. read back: every block against the hash tree, and the whole file's SHA-256
+    // 3. the card: the blocks no single piece covered, the first, one in every 64 MiB and the last (with a packed
+    // data level also its table), read back and checked against the hash table
     f = vfs_open(VFS_SD, staged, false);
     if (!f || vfs_size(f) != (int64_t)data_size) {
         fail(err, errn, "The game data file on the SD card does not have the size it was written with.");
         goto done;
     }
-    size_t block = (size_t)1 << r.log2[d], step = CHUNK / block * block;
-    if (!step) step = block;
-    FastSha256 whole;
-    fsha256_init(&whole);
-    for (uint64_t at = 0; at < data_size;) {
-        size_t k = data_size - at < step ? (size_t)(data_size - at) : step, got = 0;
-        if (k > CHUNK) {
-            fail(err, errn, "The game data uses blocks larger than SeedSwap reads at once.");
-            goto done;
-        }
-        if (vfs_read(f, (int64_t)at, buf, k, &got) != 0 || got != k) {
-            snprintf(err, errn, "Reading the game data back from the SD card failed (%s).", vfs_last_error());
-            goto done;
-        }
-        if (at == 0 && !r.packed && (k < 8 || rd64(buf) != 0x50)) {
-            fail(err, errn, "The game data does not start with a RomFS header.");
-            goto done;
-        }
-        if (!blocks_ok(table, table_size, at / block, buf, k, block)) {
-            snprintf(err, errn, "The game data read back from the SD card fails its checksum near %.2f GB: %s",
-                     (double)at / 1e9, patch ? "the update does not fit this base game, or a dump or the SD card is damaged."
-                                             : "the dump or the SD card is damaged.");
-            goto done;
-        }
-        fsha256_update(&whole, buf, k);
-        at += k;
-        if (!tick(&pr, k, "Checking what was written", at, data_size)) {
-            fail(err, errn, "Stopped.");
-            goto done;
-        }
+    for (uint64_t m = 0; m < data_size; m += WB_SPOT_EVERY) mark(marks, m / block);
+    if (nblocks) mark(marks, nblocks - 1);
+    if (copied != data_size) {
+        // the pieces did not cover the data (no dump seen so far does that): blocks nothing was written to are
+        // checked too, so all of it is read back, as before the in-memory check
+        app_log("romfs: the pieces cover %llu of %llu bytes; all of it is read back", (unsigned long long)copied,
+                (unsigned long long)data_size);
+        memset(marks, 0xff, (size_t)(nblocks / 8 + 1));
     }
-    fsha256_final(&whole, out->sha256);
+    if (r.packed)
+        for (uint64_t at = r.pk_off / block * block; at < r.pk_off + r.pk_size && at < data_size; at += block)
+            mark(marks, at / block);
+    if (!card_blocks(f, table, table_size, data_size, block, marks, buf, !r.packed, &pr, out, patch != NULL, err, errn))
+        goto done;
 
-    // 4. a packed data level, now checked: unpacked into romfs.bin
+    // 4. a packed data level, now checked: unpacked into romfs.bin (the blocks it reads from the card are checked
+    // as they come)
     if (r.packed) {
         r.pk_file = f;
         f = NULL;
+        r.table = table;
+        r.table_size = table_size;
+        r.data_size = data_size;
+        r.block = block;
+        r.seen = marks;
         bool unpacked = unpack(&r, path, &pr, out);
         vfs_close(r.pk_file);
         vfs_delete(VFS_SD, packed);
@@ -1151,10 +1357,12 @@ bool stage_romfs(Nca *base, Nca *patch, const char *path, ProgressFn cb, RomfsRe
     out->restarts = (base->ncz ? ncz_restarts(base->ncz) : 0) + (patch && patch->ncz ? ncz_restarts(patch->ncz) : 0);
     ok = true;
 done:
+    wb_free(w);   // before the file: the writer may still hold it
     if (f) vfs_close(f);
     if (!ok && created) vfs_delete(VFS_SD, staged);
     free(hashes);
     free(buf);
+    free(marks);
     free(r.ext);
     free(r.sp_rows);
     return ok;

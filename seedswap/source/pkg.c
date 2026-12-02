@@ -187,27 +187,36 @@ static bool section_key(Nca *n) {
         const PkgTicket *t = NULL;
         for (int i = 0; i < p->ticket_count; i++)
             if (!p->tickets[i].bad && !memcmp(p->tickets[i].rights_id, h + 0x230, 16)) t = &p->tickets[i];
-        if (!t) {
-            snprintf(n->err, sizeof(n->err),
-                     "The game data (%s) is encrypted with a title key, and the ticket that holds it is not in the "
-                     "dump. Dump the game again with its ticket included, or use a cartridge dump.", n->e->name);
-            return false;
-        }
-        if (!t->common) {
-            snprintf(n->err, sizeof(n->err),
-                     "The dump's ticket is personalised (issued to console %016llx): its title key can only be "
-                     "opened on that console. Dump the game again with a common ticket.", (unsigned long long)t->device_id);
+        // the title key, still encrypted with the title KEK: from a common ticket in the dump, else from the
+        // user's title.keys (its "rights ID = title key" lines are in the keys text, keys_read)
+        uint8_t title_key[16];
+        char rights[33];
+        for (int b = 0; b < 16; b++) snprintf(rights + 2 * b, 3, "%02x", h[0x230 + b]);
+        if (t && t->common) memcpy(title_key, t->title_key, 16);
+        else if (!keys_get(p->keys, rights, title_key, 16)) {
+            if (!t)
+                snprintf(n->err, sizeof(n->err),
+                         "The game data (%s) needs a title key, and the dump has no ticket for it. Dump the game again "
+                         "with its ticket, or put title.keys from the console that bought it at SD:/switch/title.keys.",
+                         n->e->name);
+            else
+                snprintf(n->err, sizeof(n->err),
+                         "The dump's ticket is personalised (issued to console %016llx): its title key can only be "
+                         "opened on that console. Dump the game again with a common ticket, or put title.keys from that "
+                         "console at SD:/switch/title.keys.", (unsigned long long)t->device_id);
             return false;
         }
         snprintf(name, sizeof(name), "titlekek_%02x", gen);
         uint8_t kek[16];
         if (!keys_get(p->keys, name, kek, 16)) {
+            memset(title_key, 0, sizeof(title_key));
             snprintf(n->err, sizeof(n->err), "prod.keys has no %s, which this dump needs. Dump the keys again from a "
                      "console on a newer system version.", name);
             return false;
         }
-        aes128_ecb_decrypt(kek, t->title_key, n->key, 16);
+        aes128_ecb_decrypt(kek, title_key, n->key, 16);
         memset(kek, 0, sizeof(kek));
+        memset(title_key, 0, sizeof(title_key));
         return n->keyed = true;
     }
     static const char *AREAS[] = {"application", "ocean", "system"};
@@ -645,6 +654,46 @@ const uint8_t *pkg_romfs_file(const uint8_t *img, size_t size, const char *name,
     return romfs_file(img, size, name, len);
 }
 
+// Control data a repacker made up (NSP Box: "original control not preserved") names the game after its folder
+// in every language, "DonkeyKongBananza", with no publisher. A real game always has a publisher.
+bool pkg_name_made_up(const uint8_t *nacp) {
+    bool any = false;
+    for (int i = 0; i < 16; i++) {
+        const char *e = (const char *)nacp + i * 0x300;
+        if (e[0x200]) return false;
+        size_t len = strnlen(e, 0x200);
+        if (!len) continue;
+        if (memchr(e, ' ', len)) return false;
+        any = true;
+    }
+    return any;
+}
+
+// Such a name with spaces between its words: "Donkey Kong Bananza", "Mario Kart 8 Deluxe", "Super Mario 3D
+// World", "HD Remaster"; '_' is a space. Bytes past ASCII are kept as they are.
+void pkg_name_words(const char *in, size_t len, char *out, size_t cap) {
+    size_t o = 0;
+    if (!cap) return;
+#define IS_UP(c) ((c) >= 'A' && (c) <= 'Z')
+#define IS_LO(c) ((c) >= 'a' && (c) <= 'z')
+#define IS_DIG(c) ((c) >= '0' && (c) <= '9')
+    for (size_t i = 0; i < len && in[i] && o + 1 < cap; i++) {
+        unsigned char c = (unsigned char)in[i], p = i ? (unsigned char)in[i - 1] : 0;
+        unsigned char nx = i + 1 < len ? (unsigned char)in[i + 1] : 0;
+        bool gap = i && ((IS_UP(c) && IS_LO(p)) || (IS_UP(c) && (IS_UP(p) || IS_DIG(p)) && IS_LO(nx)) ||
+                         (IS_DIG(c) && (IS_UP(p) || IS_LO(p))));
+        if (c == '_') c = ' ';
+        if (gap && o && out[o - 1] != ' ' && o + 2 < cap) out[o++] = ' ';
+        if (c == ' ' && (!o || out[o - 1] == ' ')) continue;
+        out[o++] = (char)c;
+    }
+#undef IS_UP
+#undef IS_LO
+#undef IS_DIG
+    while (o && out[o - 1] == ' ') o--;
+    out[o] = 0;
+}
+
 static bool read_control(Pkg *p, int entry, PkgControl *out) {
     char err[200];
     Nca n;
@@ -678,6 +727,7 @@ static bool read_control(Pkg *p, int entry, PkgControl *out) {
         return false;
     }
     snprintf(out->name, sizeof(out->name), "%.*s", 0x200, (const char *)nacp + lang * 0x300);
+    if (pkg_name_made_up(nacp)) pkg_name_words((const char *)nacp + lang * 0x300, 0x200, out->name, sizeof(out->name));
     snprintf(out->publisher, sizeof(out->publisher), "%.*s", 0x100, (const char *)nacp + lang * 0x300 + 0x200);
     snprintf(out->display_version, sizeof(out->display_version), "%.*s", 0x10, (const char *)nacp + 0x3060);
     out->add_on_base_id = rd64(nacp + 0x3070);
@@ -689,6 +739,8 @@ static bool read_control(Pkg *p, int entry, PkgControl *out) {
     out->save_user_journal_max = rd64(nacp + 0x3150);
     out->save_device_max = rd64(nacp + 0x3158);
     out->save_device_journal_max = rd64(nacp + 0x3160);
+    out->cache_storage = rd64(nacp + 0x3170);
+    out->cache_storage_journal = rd64(nacp + 0x3178);
     char icon_name[48];
     snprintf(icon_name, sizeof(icon_name), "icon_%s.dat", LANGS[lang]);
     size_t icon_len = 0;

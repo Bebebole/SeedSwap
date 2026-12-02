@@ -48,6 +48,9 @@ static const uint8_t NCA_HEADER_MODULI[2][256] = {
     },
 };
 
+// ---- RSA public operation: limbs of 32 bits, little-endian, Montgomery multiplication.
+// Sized for the largest key in use (RSA-3072, Switch 2 NPDMs); every call says how many limbs of
+// that it uses, so RSA-2048 (64 limbs) and RSA-3072 (96) share one implementation.
 #define LIMBS_MAX 96
 #define RSA_MAX_BYTES (LIMBS_MAX * 4)
 typedef struct { uint32_t v[LIMBS_MAX]; } Big;
@@ -76,7 +79,7 @@ static int big_cmp(const Big *a, const Big *b, int limbs) {
     return 0;
 }
 
-static void big_sub(uint32_t *a, const uint32_t *b, int limbs) {
+static void big_sub(uint32_t *a, const uint32_t *b, int limbs) {  // a -= b (the borrow out is dropped)
     uint64_t borrow = 0;
     for (int i = 0; i < limbs; i++) {
         uint64_t d = (uint64_t)a[i] - b[i] - borrow;
@@ -85,6 +88,7 @@ static void big_sub(uint32_t *a, const uint32_t *b, int limbs) {
     }
 }
 
+// r = a * b / 2^(32 * limbs) mod n (CIOS); a, b < n
 static void mont_mul(Big *r, const Big *a, const Big *b, const Big *n, uint32_t n0inv, int limbs) {
     uint32_t t[LIMBS_MAX + 2] = {0};
     for (int i = 0; i < limbs; i++) {
@@ -117,6 +121,7 @@ static void mont_mul(Big *r, const Big *a, const Big *b, const Big *n, uint32_t 
     *r = out;
 }
 
+// m = s^65537 mod n, over `limbs` 32-bit limbs
 static bool rsa_public(const uint8_t *modulus, const uint8_t *signature, uint8_t *out, int limbs) {
     Big n, s, r2, one = {{0}}, a, sm;
     big_from_be(&n, modulus, limbs);
@@ -125,6 +130,7 @@ static bool rsa_public(const uint8_t *modulus, const uint8_t *signature, uint8_t
     uint32_t inv = n.v[0];                      // n^-1 mod 2^32 by Newton's iteration
     for (int i = 0; i < 5; i++) inv *= 2 - n.v[0] * inv;
     uint32_t n0inv = (uint32_t)0 - inv;
+    // r2 = 2^(64 * limbs) mod n, by doubling
     memset(&r2, 0, sizeof(r2));
     r2.v[0] = 1;
     for (int k = 0; k < 2 * 32 * limbs; k++) {
@@ -133,12 +139,12 @@ static bool rsa_public(const uint8_t *modulus, const uint8_t *signature, uint8_t
         r2.v[0] <<= 1;
         if (carry || big_cmp(&r2, &n, limbs) >= 0) big_sub(r2.v, n.v, limbs);
     }
-    mont_mul(&sm, &s, &r2, &n, n0inv, limbs);
+    mont_mul(&sm, &s, &r2, &n, n0inv, limbs);   // s * R mod n
     a = sm;
     for (int i = 0; i < 16; i++) mont_mul(&a, &a, &a, &n, n0inv, limbs);
-    mont_mul(&a, &a, &sm, &n, n0inv, limbs);
+    mont_mul(&a, &a, &sm, &n, n0inv, limbs);    // s^65537 * R
     one.v[0] = 1;
-    mont_mul(&a, &a, &one, &n, n0inv, limbs);
+    mont_mul(&a, &a, &one, &n, n0inv, limbs);   // s^65537
     big_to_be(&a, out, limbs);
     return true;
 }
@@ -159,6 +165,8 @@ static void mgf1_sha256(const uint8_t *seed, size_t seed_len, uint8_t *out, size
     }
 }
 
+// EMSA-PSS-VERIFY with SHA-256 for a `k`-byte key (256 = RSA-2048, 384 = RSA-3072).
+// emBits = 8k - 1: one leading zero bit, then maskedDB (k - 33 bytes), H (32 bytes), 0xBC.
 static bool pss_verify_digest(const uint8_t *modulus, const uint8_t *signature, const uint8_t mhash[32], size_t k) {
     uint8_t em[RSA_MAX_BYTES], db[RSA_MAX_BYTES];
     if (k < 64 || k > RSA_MAX_BYTES || k % 4) return false;

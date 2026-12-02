@@ -268,14 +268,18 @@ int nso_load(const uint8_t *file, size_t file_size, NsoImage *out, char *error, 
     out->image_size = (end + 0xfff) & ~(uint64_t)0xfff;
     if (out->image_size > ((uint64_t)1 << 31))
         return fail(error, error_size, "NSO image is too large");
+    int zbic = (flags & 0x80) && (flags & 7);   /* Switch 2: compressed segments are ZBIC, not LZ4 */
+    if (zbic && !zbic_decompress)
+        return fail(error, error_size, "a Switch 2 compressed NSO, which this build cannot read");
     out->image = calloc(1, (size_t)out->image_size);
     if (!out->image)
         return fail(error, error_size, "not enough memory for the module image");
     for (int i = 0; i < 3; i++) {
         uint8_t *target = out->image + out->mem[i];
         if (out->compressed[i]) {
-            if (lz4_decompress(file + out->file_off[i], out->file_size_of[i], target, out->size[i]) !=
-                (long)out->size[i]) {
+            const uint8_t *src = file + out->file_off[i];
+            if ((zbic ? zbic_decompress(src, out->file_size_of[i], target, out->size[i])
+                      : lz4_decompress(src, out->file_size_of[i], target, out->size[i])) != (long)out->size[i]) {
                 nso_free(out);
                 return fail(error, error_size, "an NSO segment does not decompress");
             }
@@ -331,6 +335,14 @@ int nso_build(const NsoImage *nso, unsigned changed, uint8_t **out, size_t *out_
     uint32_t name_off = rd32(nso->file + 0x1c), name_size = rd32(nso->file + 0x2c);
     if ((uint64_t)name_off + name_size > nso->file_size)
         return -1;
+    uint32_t flags = rd32(nso->file + 0x0c);
+    /* A ZBIC module (Switch 2) with a change is written back with every segment stored uncompressed (there is no
+     * ZBIC compressor here, and the flag covers all segments), as the Switch 2 mod loaders hand modules to Loader. */
+    int store_all = (flags & 0x80) && (flags & 7) && changed;
+    if (store_all) {
+        changed = 7;
+        flags &= ~UINT32_C(0x87);
+    }
     size_t capacity = 0x100 + name_size;
     for (int i = 0; i < 3; i++)
         capacity += (changed & (1u << i)) ? lz4_bound(nso->size[i]) : nso->file_size_of[i];
@@ -341,7 +353,6 @@ int nso_build(const NsoImage *nso, unsigned changed, uint8_t **out, size_t *out_
     memcpy(file + 0x100, nso->file + name_off, name_size);
     wr32(file + 0x1c, 0x100);
     size_t at = 0x100 + name_size;
-    uint32_t flags = rd32(nso->file + 0x0c);
     for (int i = 0; i < 3; i++) {
         size_t length;
         if (!(changed & (1u << i))) {
@@ -349,7 +360,7 @@ int nso_build(const NsoImage *nso, unsigned changed, uint8_t **out, size_t *out_
             memcpy(file + at, nso->file + nso->file_off[i], length);
         } else {
             const uint8_t *data = nso->image + nso->mem[i];
-            if (nso->compressed[i]) {
+            if (nso->compressed[i] && !store_all) {
                 long packed = lz4_compress(data, nso->size[i], file + at, capacity - at);
                 if (packed < 0) {
                     free(file);

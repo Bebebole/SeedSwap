@@ -4,6 +4,8 @@
 // save through fsp-srv (HEN's FS proxy root, as mxdump/mxwrite use it).
 #include "platform.h"
 #include "vfs_raw.h"
+#include "sigcmd.h"
+#include "util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,6 +85,61 @@ uint64_t plat_buttons_down(void) { return g_down; }
 uint64_t plat_buttons_held(void) { return g_held; }
 uint64_t plat_ms(void) { return armTicksToNs(armGetSystemTick()) / 1000000ULL; }
 void plat_sleep_ms(int ms) { svcSleepThread((s64)ms * 1000000LL); }
+
+struct PlatThread {
+    Thread t;
+    void (*fn)(void *);
+    void *arg;
+};
+struct PlatSem { Semaphore s; };
+
+static void thread_entry(void *p) {
+    PlatThread *t = p;
+    t->fn(t->arg);
+}
+
+// The writer runs at the main thread's priority, on another core the process may use when there is one (it
+// mostly waits on fsp-srv or ncm; the main thread decrypts, hashes and unpacks meanwhile).
+PlatThread *plat_thread_start(void (*fn)(void *), void *arg) {
+    PlatThread *t = calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    t->fn = fn;
+    t->arg = arg;
+    s32 prio = 0x2c;
+    if (R_FAILED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE))) prio = 0x2c;
+    u64 mask = 0;
+    int here = svcGetCurrentProcessorNumber(), core = -2;
+    if (R_SUCCEEDED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
+        for (int c = 0; c < 4 && core == -2; c++)
+            if (c != here && (mask >> c & 1)) core = c;
+    if (R_FAILED(threadCreate(&t->t, thread_entry, t, NULL, 0x20000, prio, core)) &&
+        (core == -2 || R_FAILED(threadCreate(&t->t, thread_entry, t, NULL, 0x20000, prio, -2)))) {
+        free(t);
+        return NULL;
+    }
+    if (R_FAILED(threadStart(&t->t))) {
+        threadClose(&t->t);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+void plat_thread_join(PlatThread *t) {
+    if (!t) return;
+    threadWaitForExit(&t->t);
+    threadClose(&t->t);
+    free(t);
+}
+
+PlatSem *plat_sem_new(int count) {
+    PlatSem *s = malloc(sizeof(*s));
+    if (s) semaphoreInit(&s->s, (u64)count);
+    return s;
+}
+void plat_sem_wait(PlatSem *s) { semaphoreWait(&s->s); }
+void plat_sem_post(PlatSem *s) { semaphoreSignal(&s->s); }
+void plat_sem_free(PlatSem *s) { free(s); }
 void plat_keep_awake(bool on) { (void)appletSetAutoSleepDisabled(on); }  // best effort: an error changes nothing
 
 bool plat_poll_stop(void) {
@@ -525,6 +582,200 @@ static Result open_loader_root(Service *out, bool *owned) {
     return 0;
 }
 
+// HEN's homebrew commands (libkaihen's protocol.h): 0 GetStatus (its protocol version), 24 GetLayeredFsStatus
+// (phase 10 is Ready), 22 OpenPlugin, and 27 SetSignaturePatches / 28 GetSignaturePatches, which only the HEN
+// of ouncebrew/kaihen#34 has (in kaiHEN 20261201.1, protocol 14, 27 is GetFilesystemProcess, for SeedSwap's
+// plugin; SeedSwap sends 27 only where 28 answers). From 20261201 an unknown command answers sf's
+// UnknownCommandId (0x1ba0a), before it libnx's BadInput; 20261201 has romfs.bin in parts, romfs.replace and
+// exefs/main.npdm (level 3) but no signature patches. 20261128's HEN (213444 bytes) is the one build with
+// LayeredFS that leaves Switch 1 games out.
+#define HEN_GET_STATUS 0
+#define HEN_OPEN_PLUGIN 22
+#define HEN_GET_LAYEREDFS_STATUS 24
+#define HEN_SET_SIGNATURE_PATCHES 27
+#define HEN_GET_SIGNATURE_PATCHES 28
+#define HEN_UNKNOWN_COMMAND 0x1ba0a
+
+static Result hen_open(Service *hen) {
+    Service ro;
+    Result rc = kaihenGetRoSession(&ro);
+    if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ro, hen);
+    return rc;
+}
+
+// asked once a run: what HEN answers doesn't change while it runs
+static int g_level = -2;
+static bool g_hen_patches;
+
+int plat_layeredfs(void) {
+    if (g_level != -2) return g_level;
+    Service hen;
+    struct { u32 phase; Result result; u64 detail; } st = {0};
+    u32 on = 0;
+    if (R_FAILED(hen_open(&hen))) return -1;
+    Result rc = serviceDispatchOut(&hen, HEN_GET_LAYEREDFS_STATUS, st);
+    Result sig = serviceDispatchOut(&hen, HEN_GET_SIGNATURE_PATCHES, on);
+    serviceClose(&hen);
+    if (R_FAILED(rc)) return g_level = -1;
+    g_hen_patches = R_SUCCEEDED(sig);
+    if (st.phase != 10) return g_level = 0;
+    if (g_hen_patches || sig == HEN_UNKNOWN_COMMAND) return g_level = 3;
+    bool dir = false;
+    int64_t size = -1;
+    return g_level = vfs_stat(VFS_SD, "/kaihen/bin/hen/main", &dir, &size) == 0 && size == 213444 ? 1 : 2;
+}
+
+// SeedSwap's plugin (sigcmd.h), through HEN; false when HEN doesn't list it
+static bool plugin_open(Service *out) {
+    Service hen;
+    if (R_FAILED(hen_open(&hen))) return false;
+    struct { char name[64]; } in = {{0}};
+    snprintf(in.name, sizeof(in.name), "%s", SIGCMD_PLUGIN_NAME);
+    Handle h = INVALID_HANDLE;
+    Result rc = serviceDispatchIn(&hen, HEN_OPEN_PLUGIN, in,
+        .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+        .out_handles = &h);
+    serviceClose(&hen);
+    if (R_FAILED(rc)) return false;
+    serviceCreate(out, h);
+    return true;
+}
+
+static bool plugin_status(SigCmdStatus *st) {
+    Service p;
+    if (!plugin_open(&p)) return false;
+    Result rc = serviceDispatchOut(&p, SIGCMD_GET_STATUS, *st);
+    serviceClose(&p);
+    return R_SUCCEEDED(rc) && st->version >= 1;
+}
+
+SigSource plat_signature_source(void) {
+    plat_layeredfs();
+    if (g_hen_patches) return SIGSRC_HEN;
+    SigCmdStatus st = {0};
+    if (!plugin_status(&st)) return SIGSRC_NONE;
+    if (st.version < SIGCMD_VERSION) return SIGSRC_PLUGIN_OUTDATED;
+    return st.flags & SIGCMD_HAS_FS ? SIGSRC_PLUGIN : st.flags & SIGCMD_OLD_HEN ? SIGSRC_PLUGIN_OLD_HEN
+                                                                                : SIGSRC_PLUGIN_NO_FS;
+}
+
+int plat_hen_protocol(void) {
+    static int protocol = -2;
+    if (protocol != -2) return protocol;
+    Service hen;
+    struct { u64 process_id; u32 protocol_version; Result initialization_result; } st = {0};
+    if (R_FAILED(hen_open(&hen))) return protocol = -1;
+    Result rc = serviceDispatchOut(&hen, HEN_GET_STATUS, st);
+    serviceClose(&hen);
+    return protocol = R_FAILED(rc) ? -1 : (int)st.protocol_version;
+}
+
+int plat_signature_patches(void) {
+    plat_layeredfs();
+    if (g_hen_patches) {
+        Service hen;
+        u32 on = 0;
+        if (R_FAILED(hen_open(&hen))) return -1;
+        Result rc = serviceDispatchOut(&hen, HEN_GET_SIGNATURE_PATCHES, on);
+        serviceClose(&hen);
+        return R_FAILED(rc) ? -1 : on != 0;
+    }
+    SigCmdStatus st = {0};
+    if (!plugin_status(&st) || !(st.flags & SIGCMD_HAS_FS)) return -1;
+    return (st.on & SIGCMD_NEEDED) == SIGCMD_NEEDED;
+}
+
+int plat_signature_patches_set(bool on) {
+    plat_layeredfs();
+    const u32 value = on ? 1 : 0;
+    Service s;
+    Result rc;
+    if (g_hen_patches) {
+        rc = hen_open(&s);
+        if (R_FAILED(rc)) return (int)rc;
+        rc = serviceDispatchIn(&s, HEN_SET_SIGNATURE_PATCHES, value);
+    } else {
+        if (!plugin_open(&s)) return 0xf601;
+        rc = serviceDispatchIn(&s, SIGCMD_SET, value);
+    }
+    serviceClose(&s);
+    return (int)rc;
+}
+
+// the plugin, built into the NRO (sigplugin.S)
+extern const uint8_t seedswap_sig_nso[];
+extern const uint8_t seedswap_sig_nso_end[];
+
+int plat_signature_plugin_install(void) {
+    size_t n = (size_t)(seedswap_sig_nso_end - seedswap_sig_nso);
+    VfsFile *f = vfs_open(VFS_SD, SIGCMD_PLUGIN_FILE, false);
+    if (f) {   // the same build already: nothing to do
+        bool same = vfs_size(f) == (int64_t)n;
+        uint8_t *have = same ? malloc(n) : NULL;
+        size_t got = 0;
+        same = have && vfs_read(f, 0, have, n, &got) == 0 && got == n && !memcmp(have, seedswap_sig_nso, n);
+        free(have);
+        vfs_close(f);
+        if (same) return 0;
+    }
+    mkdirs(VFS_SD, "/kaihen/plugins");
+    if (vfs_stat(VFS_SD, SIGCMD_PLUGIN_FILE, NULL, NULL) == 0) vfs_delete(VFS_SD, SIGCMD_PLUGIN_FILE);
+    f = vfs_create(VFS_SD, SIGCMD_PLUGIN_FILE, (int64_t)n) == 0 ? vfs_open(VFS_SD, SIGCMD_PLUGIN_FILE, true) : NULL;
+    bool ok = f && vfs_write(f, 0, seedswap_sig_nso, n) == 0 && vfs_flush(f) == 0;
+    if (f) vfs_close(f);
+    return ok ? 1 : -1;
+}
+
+// FS's OpenCodeFileSystem as Loader calls it: the program's code verification data comes back with its code
+// files. The game can be on the SD card, in the console's memory or on a game card, and a 04 program is
+// Switch 2 content (attributes 1) unless it was installed from a Switch 1 format dump.
+int plat_read_program_policy(uint64_t program, uint8_t **npdm, size_t *n, uint8_t info[0x1a4]) {
+    static const u8 STORAGES[] = {NcmStorageId_SdCard, NcmStorageId_BuiltInUser, NcmStorageId_GameCard};
+    *npdm = NULL;
+    *n = 0;
+    Service ldr;
+    bool owned = false;
+    if (R_FAILED(open_loader_root(&ldr, &owned))) return -1;
+    int found = -1;
+    for (int a = program >> 56 == 0x04 ? 1 : 0; a >= 0 && found; a--)
+        for (size_t s = 0; s < sizeof(STORAGES) && found; s++) {
+            const struct {
+                u8 attributes;
+                u8 storage_id;
+                u64 program_id;
+            } in = {(u8)a, STORAGES[s], program};
+            static u8 code_info[0x1a4];
+            FsFileSystem code;
+            FsFile f;
+            s64 size = 0;
+            u64 got = 0;
+            memset(&code, 0, sizeof(code));
+            memset(code_info, 0, sizeof(code_info));
+            if (R_FAILED(serviceDispatchIn(&ldr, 0, in,
+                    .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+                    .buffers = {{code_info, sizeof(code_info)}},
+                    .out_num_objects = 1,
+                    .out_objects = &code.s)))
+                continue;
+            if (R_SUCCEEDED(fsFsOpenFile(&code, "/main.npdm", FsOpenMode_Read, &f))) {
+                uint8_t *d = NULL;
+                if (R_SUCCEEDED(fsFileGetSize(&f, &size)) && size > 0 && size <= 0x10000 && (d = malloc((size_t)size)) &&
+                    R_SUCCEEDED(fsFileRead(&f, 0, d, (u64)size, 0, &got)) && got == (u64)size) {
+                    *npdm = d;
+                    *n = (size_t)size;
+                    memcpy(info, code_info, sizeof(code_info));
+                    found = 0;
+                } else {
+                    free(d);
+                }
+                fsFileClose(&f);
+            }
+            fsFsClose(&code);
+        }
+    if (owned) serviceClose(&ldr);
+    return found;
+}
+
 int plat_read_system_patcher(uint8_t **out, size_t *size, char *err, size_t errn) {
     *out = NULL;
     *size = 0;
@@ -586,7 +837,7 @@ int plat_read_system_patcher(uint8_t **out, size_t *size, char *err, size_t errn
 // ---- HOME installs: ncm on the SD card (storage 5) and ns's application records. ns command IDs on 23.0.1
 // (IApplicationManagerInterface): 16 PushApplicationRecord {u8 event, 7 pad, u64 id} + in-buffer of
 // {NcmContentMetaKey, u8 storage, 7 pad}; 27 DeleteApplicationRecord {u64}; 404 InvalidateApplicationControlCache
-// {u64} (kernel-research/home-entries/re-scratch/out/ns-impl-table.txt). Game Vault pushes the same way.
+// {u64}. Game Vault pushes the same way.
 static NcmContentStorage g_home_cs;
 static NcmContentMetaDatabase g_home_db;
 static Service g_home_am;
