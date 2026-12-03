@@ -21,7 +21,7 @@ Needs firmware 23.0.1 and kaiHEN 20261201.1.
 | | |
 |---|---|
 | ![SeedSwap's Library](images/library.png) | ![Converting a dump on the console](images/convert.png) |
-| ![Putting a game on the HOME menu](images/home-confirm.png) | ![Picking a host](images/hosts.png) |
+| ![Choosing the HOME icon for a game](images/home.png) | ![Picking a host](images/hosts.png) |
 | ![Saves and backups](images/saves.png) | ![Mods](images/mods.png) |
 
 *Screenshots from the PC preview. The users are made up.*
