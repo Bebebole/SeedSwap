@@ -63,7 +63,7 @@ yourself, see `seedswap/README.md`.
 ## Licences
 
 - **GPL-2.0 (`LICENSE`)** for everything here except the parts below.
-- **MIT or public domain:** `seedswap/source/vendor/stb_image.h`.
+- **MIT or public domain:** `seedswap/source/vendor/stb_image.h`, `seedswap/source/vendor/stb_image_write.h`.
 - **GPL-2.0:** `seedswap/source/vendor/zstd-zbic/`, Zstandard with Atmosphère's changes (its `NOTICE`).
 - **Ubuntu font licence:** `seedswap/source/font_data.c` and `seedswap/assets/fonts/`
   (`licenses/UBUNTU-FONT-LICENCE.txt`).

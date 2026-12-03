@@ -114,13 +114,11 @@ bool user_name(const Uid *uid, char *out, size_t n);  // profile nickname, false
 typedef struct { uint64_t id; char name[64]; int platform; } AppEntry;
 int apps_list(AppEntry *out, int max);
 
-// An HTTPS GET (the console's sockets and ssl service, its own trusted CAs), following redirects; at most max bytes.
-// headers: more request header lines ("Name: value\r\n" each), or NULL. *out is malloc'd. False with a sentence in
-// err. For the HOME name and icon downloads (titleinfo.h). progress (optional) gets the bytes read and the
-// total when the answer's Content-Length is known (0 until then).
-typedef void (*HttpsProgressFn)(size_t bytes, size_t total, void *user);
-bool plat_https_get(const char *url, const char *headers, uint8_t **out, size_t *n, size_t max,
-                    HttpsProgressFn progress, void *user, char *err, size_t errn);
+// An HTTPS GET following redirects, at most max bytes; *out is malloc'd. False with a sentence in err. progress
+// (optional) gets the bytes read and the total once known (else 0); false from it stops the download.
+typedef bool (*HttpsProgressFn)(size_t bytes, size_t total, void *user);
+bool plat_https_get(const char *url, uint8_t **out, size_t *n, size_t max, HttpsProgressFn progress, void *user,
+                    char *err, size_t errn);
 // The software keyboard: the typed text in out. False when cancelled or when there is no keyboard.
 bool plat_keyboard(const char *guide, const char *initial, char *out, size_t outn);
 
@@ -190,10 +188,8 @@ int home_record_push(uint64_t app, const uint8_t (*keys)[16], int n);
 int home_record_delete(uint64_t app);
 int home_launch_version(uint64_t app, uint32_t version);   // avm: the version the game may start at
 int home_control_invalidate(uint64_t app);                  // ns drops its cached name and icon
-// The console's update list (avm): make `app`'s latest version equal to the installed version, so HOME stops
-// offering an update. The original list is backed up under SD:/config/version-list-editor before any change.
-int version_list_hide_update(uint64_t app, uint32_t installed_version, char *err, size_t errn);
-// Put the original version list back (the first backup made by version_list_hide_update).
-int version_list_restore(char *err, size_t errn);
-bool version_list_backup_exists(void);
+// The console's version list (avm): the newest version of each game, which HOME offers as an update.
+typedef struct { uint64_t app; uint32_t version, required; } VersionEntry;
+int home_version_list_read(VersionEntry *out, uint32_t max, uint32_t *count);
+int home_version_list_write(const VersionEntry *e, uint32_t count);
 const char *home_last_error(void);

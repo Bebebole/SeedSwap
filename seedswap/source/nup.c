@@ -260,8 +260,7 @@ Nup *nup_open(NupReadFn read, void *user, uint64_t size, char *err, size_t errn)
     n->newest = n->base;
     for (int i = 0; n->base >= 0 && i < n->count; i++) {
         const NupTitle *x = &n->titles[i];
-        // Some dumps give the update the base game's own ID (the kind says it is the update), others the
-        // usual base | 0x800. Accept both.
+        // some dumps give the update the base game's own ID
         if (x->update && (x->title_id == n->titles[n->base].title_id ||
                           x->title_id == (n->titles[n->base].title_id | 0x800)) &&
             (n->newest == n->base || x->version > n->titles[n->newest].version))
@@ -379,11 +378,7 @@ void nup_display_version(const Nup *n, char *out, size_t outn) {
         if (v) text_of(v, len, out, outn);
         free(b);
     }
-    if (!out[0] && i >= 0) {
-        uint32_t v = n->titles[i].version;
-        snprintf(out, outn, "%u.%u.%u", (v >> 16) & 0xffff, (v >> 8) & 0xff, v & 0xff);
-    }
-    if (!out[0]) snprintf(out, outn, "0.0.0");
+    if (!out[0] && i >= 0) snprintf(out, outn, "%u", n->titles[i].version);
 }
 
 void nup_publisher(const Nup *n, char *out, size_t outn) {
@@ -397,7 +392,7 @@ void nup_publisher(const Nup *n, char *out, size_t outn) {
         if (!b) continue;
         uint32_t len = 0;
         const uint8_t *v = field(b, size, 2, &len);
-        if (v && len >= 0x300) text_of(v + 0x200, len - 0x200, out, outn);
+        if (v) pkg_nacp_names(v, len, NULL, 0, out, outn);
         free(b);
     }
 }

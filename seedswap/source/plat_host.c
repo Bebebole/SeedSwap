@@ -13,8 +13,11 @@
 //   SEEDSWAP_TIME   fixed clock text "2026-11-20 19:00" (default) for reproducible frames
 //   SEEDSWAP_HOME   directory that stands in for ncm's SD storage and ns's records (home_* calls):
 //                   placeholders/, contents/<id>.nca, meta/<key>.bin, records/<app>.txt (one key per line),
-//                   launch/<app>.txt; a record also counts for an ID in SEEDSWAP_APPS.
+//                   launch/<app>.txt, avm/version-list.bin (the version list's 16-byte entries); a record also
+//                   counts for an ID in SEEDSWAP_APPS.
 //                   SEEDSWAP_HOME_FAIL=<call name> makes that call fail (home_placeholder_write, ...)
+//   SEEDSWAP_NET    set: plat_https_get downloads with curl; else it fails
+//   SEEDSWAP_KEYBOARD the text plat_keyboard "types"; unset: cancelled
 #define _GNU_SOURCE
 #include "platform.h"
 #include "sigcmd.h"
@@ -841,38 +844,41 @@ int home_launch_version(uint64_t app, uint32_t version) {
     return home_write_file("launch", id, ".txt", text, strlen(text));
 }
 int home_control_invalidate(uint64_t app) { (void)app; return home_failed("home_control_invalidate") ? -1 : 0; }
-int version_list_hide_update(uint64_t app, uint32_t installed_version, char *err, size_t errn) {
-    (void)app;
-    (void)installed_version;
-    snprintf(err, errn, "The version list editor only works on the console.");
-    return -1;
+int home_version_list_read(VersionEntry *out, uint32_t max, uint32_t *count) {
+    *count = 0;
+    char path[600];
+    if (home_failed("home_version_list_read") || home_path(path, sizeof(path), "avm", "version-list", ".bin")) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    *count = (uint32_t)fread(out, sizeof(*out), max, f);
+    fclose(f);
+    return 0;
 }
-int version_list_restore(char *err, size_t errn) {
-    snprintf(err, errn, "The version list editor only works on the console.");
-    return -1;
+int home_version_list_write(const VersionEntry *e, uint32_t count) {
+    char path[600];
+    if (home_failed("home_version_list_write") || home_path(path, sizeof(path), "avm", "version-list", ".bin"))
+        return -1;
+    FILE *f = fopen(path, "wb");
+    bool ok = f && fwrite(e, sizeof(*e), count, f) == count;
+    if (f) fclose(f);
+    return ok ? 0 : -1;
 }
-bool version_list_backup_exists(void) { return false; }
 
-// ---- HTTPS and the keyboard on the PC: curl, and SEEDSWAP_KEYBOARD (the text "typed")
+// ---- HTTPS and the keyboard on the PC
 
-bool plat_https_get(const char *url, const char *headers, uint8_t **out, size_t *n, size_t max,
-                    HttpsProgressFn progress, void *user, char *err, size_t errn) {
-    (void)progress;
-    (void)user;
+bool plat_https_get(const char *url, uint8_t **out, size_t *n, size_t max, HttpsProgressFn progress, void *user,
+                    char *err, size_t errn) {
     *out = NULL;
     *n = 0;
-    // one extra header at most here ("Name: value\r\n")
-    char hdr[256] = "";
-    if (headers && *headers) {
-        size_t hl = strcspn(headers, "\r\n");
-        if (hl >= sizeof(hdr) - 8 || memchr(headers, '\'', hl)) {
-            snprintf(err, errn, "Odd header.");
-            return false;
-        }
-        snprintf(hdr, sizeof(hdr), " -H '%.*s'", (int)hl, headers);
+    if (!getenv("SEEDSWAP_NET")) {
+        snprintf(err, errn, "No network in the PC preview (SEEDSWAP_NET).");
+        return false;
     }
-    // the same rule as on the console, on every request and redirect: curl follows none itself, each one is
-    // checked and asked for here
+    if (progress && !progress(0, 0, user)) {
+        snprintf(err, errn, "Stopped.");
+        return false;
+    }
+    // the console's rule on every request and redirect: curl follows none itself
     char cur[1100];
     snprintf(cur, sizeof(cur), "%s", url);
     for (int hop = 0; hop < 8; hop++) {
@@ -895,9 +901,9 @@ bool plat_https_get(const char *url, const char *headers, uint8_t **out, size_t 
         }
         close(fd);
         char cmd[1800], status[1200] = "";
-        snprintf(cmd, sizeof(cmd), "curl -s --max-redirs 0 -A '" TITLEINFO_USER_AGENT "' -H 'Accept: " TITLEINFO_ACCEPT
-                 "' -H 'Accept-Language: " TITLEINFO_ACCEPT_LANGUAGE "'%s -o '%s' -w '%%{http_code} %%{redirect_url}' '%s'",
-                 hdr, tmp, cur);
+        snprintf(cmd, sizeof(cmd), "curl -s -m 30 --max-redirs 0 -A '" TITLEINFO_USER_AGENT "' -H 'Accept: "
+                 TITLEINFO_ACCEPT "' -H 'Accept-Language: " TITLEINFO_ACCEPT_LANGUAGE
+                 "' -o '%s' -w '%%{http_code} %%{redirect_url}' '%s'", tmp, cur);
         FILE *f = popen(cmd, "r");
         if (!f || !fgets(status, sizeof(status), f)) status[0] = 0;
         if (f) pclose(f);

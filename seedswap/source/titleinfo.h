@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // A name and an icon for a game going on HOME from a .nup (which has neither): typed in, picked from the SD card,
-// or downloaded. The name comes from switchbrew's title lists (Switch 2: "Switch 2: Title list/Games", Switch 1:
-// "Title list/Games"), as the page's wiki text; the icon from Nintendo's US store: ec.nintendo.com/apps/<title
-// ID>/US leads to the game's store page, whose own product entry names its square image; Nintendo's image service
-// gives it as a 384 x 384 JPEG, the size a Switch 2 HOME icon is.
-//
-// Nintendo: only that store page (its redirects included) and that one image are ever asked for. Every other
-// Nintendo address is refused before any connection (titleinfo_host_policy, checked by plat_https_get on every
-// request and redirect). The allowed ones are looked up with a public DNS server, not the console's (90DNS blocks
-// them); everything else uses the console's DNS. Every request looks like a desktop browser's.
+// or downloaded: the name from switchbrew's title lists, the icon and publisher from Nintendo's US store page.
+// Of Nintendo's sites only that page and its image are asked for, looked up with a public DNS server (90DNS
+// blocks them).
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,9 +27,11 @@ bool titleinfo_parse_store_publisher(const char *html, char *out, size_t outn);
 // address: never contacted).
 enum { TITLEINFO_HOST_REFUSED = -1, TITLEINFO_HOST_OTHER = 0, TITLEINFO_HOST_STORE = 1 };
 int titleinfo_host_policy(const char *host, const char *path);
-// The request headers of every download: a desktop browser's (no Accept-Encoding: the answers come uncompressed).
-#define TITLEINFO_USER_AGENT \
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+#ifndef SEEDSWAP_VERSION
+#define SEEDSWAP_VERSION "dev"
+#endif
+// no Accept-Encoding: the answers come uncompressed
+#define TITLEINFO_USER_AGENT "SeedSwap/" SEEDSWAP_VERSION
 #define TITLEINFO_ACCEPT "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
 #define TITLEINFO_ACCEPT_LANGUAGE "en-US,en;q=0.9"
 // Any JPEG or PNG made into a HOME icon: cropped to a square, scaled to 384 x 384 with Lanczos-3, a baseline JPEG.

@@ -23,7 +23,7 @@
 // in-place patches (Nintendo's patches, add-on content) to grow a module. Needs the loader's live SD sizes.
 #define STAGE_EXEFS_ROOM (4u * 1024 * 1024)
 #define STAGE_EXEFS_MAX (512u * 1024 * 1024)
-#define STAGE_NPDM_PAD (0x1000u)   // room after main.npdm for a Switch 2 host's larger ACID
+#define STAGE_NPDM_PAD (0x1000u)   // room after main.npdm for a larger host ACID (HOME installs from a .nup)
 #define STAGE_MAX_FILES 16
 
 typedef struct {
@@ -58,10 +58,10 @@ typedef struct {
 // written). Returns the header's size.
 size_t stage_pfs0_header(StagePfsFile *f, int n, uint8_t *out);
 // The ExeFS image: the modules and main.npdm sorted by name, padded with zeros to stage_image_size(unpadded):
-// 32 MiB, or for larger code its size rounded to 1 MiB plus STAGE_EXEFS_ROOM.
+// 32 MiB, or for larger code its size rounded to 1 MiB plus STAGE_EXEFS_ROOM. npdm_pad: zeros after main.npdm.
 size_t stage_image_size(size_t unpadded);
-bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, uint8_t **image, size_t *unpadded,
-                 char *err, size_t errn);
+bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, size_t npdm_pad, uint8_t **image,
+                 size_t *unpadded, char *err, size_t errn);
 
 enum { POLICY_OK, POLICY_NOTE, POLICY_WARNING, POLICY_BLOCKER };
 typedef struct {

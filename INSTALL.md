@@ -60,8 +60,8 @@ through a host. Read the ban warning at the top first.
 
 1. Copy the game's dump to `SD:/switch/seedswap/nsp/`, with its update if you have one, and your
    `prod.keys` to `SD:/switch/prod.keys`.
-2. In SeedSwap, open **Convert**, pick the game and press **X**. Check the name, version and size,
-   then press **A**.
+2. In SeedSwap, open **HOME**, pick **Add a game to HOME** and choose the dump. Check the name, version
+   and size, then press **A**. For a .nup you can first type a name, pick an icon or download both.
 3. The first time, SeedSwap puts its kaiHEN plugin on the SD card and asks you to restart. Restart,
    start kaiHEN, open SeedSwap and do step 2 again.
 4. Start the game from HOME.
@@ -69,8 +69,9 @@ through a host. Read the ban warning at the top first.
 - It starts only while kaiHEN runs. After every restart, start kaiHEN and open SeedSwap once, then start
   the game.
 - It has its own save, separate from the copy in SeedSwap's library.
-- To take it off HOME, pick the same dump in **Convert**, press **X**, then **X** again. Its save is
-  kept.
+- To take it off HOME, pick it in **HOME**, choose **Remove from HOME**. Its save is kept.
+- If HOME keeps asking to update it, choose **Hide the update notice**. **Y** on the HOME page undoes
+  that.
 - Games you put on HOME with SeedSwap 1.1.0 or older: take them off HOME and add them again.
 
 ## 4. Mods

@@ -313,7 +313,7 @@ static uint8_t *small_romfs(const StagePfsFile *f, int n, size_t *size) {
 }
 
 // control.nacp as NSP Box makes one up, but with the game's name, a publisher (so the name is taken as it is),
-// American English as its one language (the one icon) and the version number as its version text. Save sizes
+// American English as its one language (the one icon) and the dump's display version. Save sizes
 // and video capture stay 0: Add to HOME gives such control data its save and turns clips on.
 static void make_nacp(uint8_t *nacp, const char *name, const char *publisher, uint64_t id,
                       const char *display_version) {
@@ -325,7 +325,7 @@ static void make_nacp(uint8_t *nacp, const char *name, const char *publisher, ui
     nacp[0x3025] = 1;              // asks for a user at start
     wr32(nacp + 0x302c, 1);        // languages: American English
     wr64(nacp + 0x3038, id);
-    snprintf((char *)nacp + 0x3060, 0x10, "%s", display_version && display_version[0] ? display_version : "0.0.0");
+    snprintf((char *)nacp + 0x3060, 0x10, "%s", display_version);
     wr64(nacp + 0x3070, id + 0x1000);
     wr64(nacp + 0x3078, id);
     nacp[0x3214] = 3;
@@ -385,7 +385,7 @@ bool nupkg_build(const char *nup_path, const char *name_in, const char *publishe
     nup_display_version(n, display_version, sizeof(display_version));
     if (publisher_in && publisher_in[0]) snprintf(publisher, sizeof(publisher), "%s", publisher_in);
     else nup_publisher(n, publisher, sizeof(publisher));
-    if (!stage_image(&x, x.game_npdm, x.game_npdm_size, &code, &code_size, err, errn)) goto done;
+    if (!stage_image(&x, x.game_npdm, x.game_npdm_size, STAGE_NPDM_PAD, &code, &code_size, err, errn)) goto done;
     stage_exefs_free(&x);
 
     snprintf(err, errn, "Not enough memory.");
@@ -398,8 +398,9 @@ bool nupkg_build(const char *nup_path, const char *name_in, const char *publishe
 
     if (!(nacp = malloc(0x4000))) goto done;
     make_nacp(nacp, name, publisher, id, display_version);
+    bool own = icon && icon_size;
     StagePfsFile cf[2] = {{"control.nacp", nacp, 0x4000},
-                          {"icon_AmericanEnglish.dat", icon && icon_size ? icon : ICON, icon && icon_size ? icon_size : sizeof(ICON)}};
+                          {"icon_AmericanEnglish.dat", own ? icon : ICON, own ? icon_size : sizeof(ICON)}};
     if (!(control = small_romfs(cf, 2, &control_size)) || !ivfc_section(&nca[1], control, control_size)) goto done;
     nca_finish(&nca[1], NCA_CONTROL, id);
 
@@ -455,8 +456,8 @@ bool nupkg_build(const char *nup_path, const char *name_in, const char *publishe
     ok = ok && vfs_flush(out) == 0;
     if (o.stopped) snprintf(err, errn, "Stopped.");
     else if (!ok) snprintf(err, errn, "%s cannot be written (%s).", out_path, vfs_last_error());
-    else app_log("HOME: %s made from the .nup: %016llx v%s \"%s\", %lld bytes", out_path, (unsigned long long)id,
-                 display_version, name, (long long)total);
+    else app_log("HOME: %s made from the .nup: %016llx v%u (%s) \"%s\", %lld bytes", out_path,
+                 (unsigned long long)id, version, display_version, name, (long long)total);
 done:
     if (out) vfs_close(out);
     if (!ok && out_path[0] && vfs_stat(VFS_SD, out_path, NULL, NULL) == 0) vfs_delete(VFS_SD, out_path);

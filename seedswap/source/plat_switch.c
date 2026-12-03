@@ -16,6 +16,8 @@
 #include <switch.h>
 #include <kaihen.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -23,12 +25,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-static uint32_t vle_rd32(const uint8_t *p) {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-static void vle_wr32(uint8_t *p, uint32_t v) {
-    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
-}
 
 static Framebuffer g_fb;
 static Canvas g_canvas;
@@ -592,33 +588,6 @@ static void apps_titles(AppEntry *out, int n) {
 // NsApplicationControlData has room for, and a buffer too small for it fails the whole request (no name either),
 // so the buffer has room for a much larger one.
 #define APPS_CONTROL_SIZE (sizeof(NacpStruct) + 0x100000)
-#define HEN_GET_SERVICE_MANAGER 19
-
-static Result hen_open(Service *hen);
-
-// ns:am2 through HEN's FS-identity service manager, for a program whose own ns session refuses control data.
-static Result apps_ns_via_hen(void) {
-    Service hen;
-    Result rc = hen_open(&hen);
-    if (R_FAILED(rc)) return rc;
-    Handle sm_handle = INVALID_HANDLE;
-    rc = serviceDispatch(&hen, HEN_GET_SERVICE_MANAGER, .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
-                         .out_handles = &sm_handle);
-    serviceClose(&hen);
-    if (R_FAILED(rc)) return rc;
-    // a borrowed session: no Initialize or Close is sent on it, only GetServiceHandle (1)
-    Service sm;
-    serviceCreate(&sm, sm_handle);
-    SmServiceName sn = smEncodeName("ns:am2");
-    u64 name;
-    memcpy(&name, sn.name, sizeof(name));
-    Handle ns = INVALID_HANDLE;
-    rc = serviceDispatchIn(&sm, 1, name, .out_handle_attrs = {SfOutHandleAttr_HipcMove}, .out_handles = &ns);
-    svcCloseHandle(sm_handle);
-    if (R_FAILED(rc)) return rc;
-    smAddOverrideHandle(smEncodeName("ns:am2"), ns);
-    return nsInitialize();
-}
 
 // One game's control data: GetApplicationControlData2 (newer systems), then the older command, from the
 // storage, the cache and the storage only.
@@ -640,12 +609,7 @@ static Result apps_control(u64 id, void *buf, u64 *size) {
 }
 
 int apps_list(AppEntry *out, int max) {
-    static bool via_hen;
-    if (R_FAILED(nsInitialize())) {
-        if (R_FAILED(apps_ns_via_hen())) return -1;
-        via_hen = true;
-        app_log("apps: ns through HEN's service manager");
-    }
+    if (R_FAILED(nsInitialize())) return -1;
     NsApplicationControlData *cd = malloc(APPS_CONTROL_SIZE);
     NsApplicationRecord recs[32];
     int n = 0, named = 0;
@@ -665,16 +629,6 @@ int apps_list(AppEntry *out, int max) {
                 e->platform = di.data.platform;
             u64 size = 0;
             Result rc = apps_control(e->id, cd, &size);
-            if (R_FAILED(rc) && !via_hen) {
-                // this program's own ns session may refuse control data: HEN's, once, for the rest of the list
-                nsExit();
-                Result hr = apps_ns_via_hen();
-                if (R_FAILED(hr)) nsInitialize();
-                via_hen = true;
-                app_log("apps: control data refused (0x%x); ns through HEN's service manager: 0x%x", (unsigned)rc,
-                        (unsigned)hr);
-                if (R_SUCCEEDED(hr)) rc = apps_control(e->id, cd, &size);
-            }
             if (R_SUCCEEDED(rc))
                 pkg_nacp_names((const uint8_t *)&cd->nacp, size < sizeof(cd->nacp) ? (size_t)size : sizeof(cd->nacp),
                                e->name, sizeof(e->name), NULL, 0);
@@ -687,7 +641,8 @@ int apps_list(AppEntry *out, int max) {
     }
     free(cd);
     app_log("apps: %d of %d names from control data", named, n);
-    if (named < n && last_rc) app_log("apps: control data failed for %d game(s), last 0x%x", n - named, (unsigned)last_rc);
+    if (named < n && last_rc)
+        app_log("apps: control data failed for %d game(s), last 0x%x", n - named, (unsigned)last_rc);
     apps_titles(out, n);
     nsExit();
     return n;
@@ -1163,160 +1118,37 @@ int home_control_invalidate(uint64_t app) {
     return R_FAILED(rc) ? home_fail("clear the cached name and icon", rc) : 0;
 }
 
-// ---- the console's update list (avm), as version-list-editor.nro edits it
+// ---- the console's version list (avm)
 
-#define VLE_DIR "/config/version-list-editor"
-#define VLE_ORIGINAL VLE_DIR "/backup-original.bin"
-#define VLE_LATEST VLE_DIR "/backup-latest.bin"
-#define VLE_MAGIC 0x31454c56u   // "VLE1", the same header the editor uses
-#define VLE_MAX 0x10000u
+_Static_assert(sizeof(VersionEntry) == sizeof(AvmVersionListEntry), "VersionEntry is avm's entry");
 
-static int vle_fail(char *err, size_t errn, const char *what, Result rc) {
-    snprintf(err, errn, "%s failed (0x%x).", what, rc);
-    return -1;
-}
-
-static bool vle_write(const char *path, const AvmVersionListEntry *e, u32 count) {
-    mkdirs(VFS_SD, VLE_DIR);
-    if (vfs_stat(VFS_SD, path, NULL, NULL) == 0) vfs_delete(VFS_SD, path);
-    size_t n = 8 + (size_t)count * sizeof(*e);
-    if (vfs_create(VFS_SD, path, (int64_t)n) != 0) return false;
-    VfsFile *f = vfs_open(VFS_SD, path, true);
-    if (!f) return false;
-    uint8_t h[8];
-    vle_wr32(h, VLE_MAGIC);
-    vle_wr32(h + 4, count);
-    bool ok = vfs_write(f, 0, h, sizeof(h)) == 0 && (!count || vfs_write(f, 8, e, (size_t)count * sizeof(*e)) == 0) &&
-              vfs_flush(f) == 0;
-    vfs_close(f);
-    return ok;
-}
-
-static bool vle_read(const char *path, AvmVersionListEntry **out, u32 *count) {
-    *out = NULL;
-    *count = 0;
-    void *buf = NULL;
-    size_t n = 0;
-    if (!read_blob(VFS_SD, path, 8 + (size_t)VLE_MAX * sizeof(AvmVersionListEntry), &buf, &n) || n < 8) {
-        free(buf);
-        return false;
-    }
-    uint32_t magic = vle_rd32(buf), c = vle_rd32((uint8_t *)buf + 4);
-    if (magic != VLE_MAGIC || c > VLE_MAX || n != 8 + (size_t)c * sizeof(AvmVersionListEntry)) {
-        free(buf);
-        return false;
-    }
-    if (c) {
-        AvmVersionListEntry *e = malloc((size_t)c * sizeof(*e));
-        if (!e) {
-            free(buf);
-            return false;
-        }
-        memcpy(e, (uint8_t *)buf + 8, (size_t)c * sizeof(*e));
-        *out = e;
-    }
-    *count = c;
-    free(buf);
-    return true;
-}
-
-bool version_list_backup_exists(void) { return vfs_stat(VFS_SD, VLE_ORIGINAL, NULL, NULL) == 0; }
-
-static int vle_import(const AvmVersionListEntry *e, u32 count, char *err, size_t errn) {
-    AvmVersionListImporter imp;
-    Result rc = avmGetVersionListImporter(&imp);
-    if (R_FAILED(rc)) return vle_fail(err, errn, "Opening the version list importer", rc);
-    rc = avmVersionListImporterSetTimestamp(&imp, (u64)time(NULL));
-    if (R_SUCCEEDED(rc)) rc = avmVersionListImporterSetData(&imp, e, count);
-    if (R_SUCCEEDED(rc)) rc = avmVersionListImporterFlush(&imp);
-    avmVersionListImporterClose(&imp);
-    if (R_FAILED(rc)) return vle_fail(err, errn, "Writing the version list", rc);
-    return 0;
-}
-
-int version_list_hide_update(uint64_t app, uint32_t installed_version, char *err, size_t errn) {
-    if (err && errn) err[0] = 0;
+int home_version_list_read(VersionEntry *out, uint32_t max, uint32_t *count) {
+    u32 n = 0;
     Result rc = avmInitialize();
-    if (R_FAILED(rc)) return vle_fail(err, errn, "Opening avm", rc);
-    int ret = -1;
-    AvmVersionListEntry *list = malloc((size_t)VLE_MAX * sizeof(*list));
-    if (!list) {
-        snprintf(err, errn, "Not enough memory.");
+    if (R_SUCCEEDED(rc)) {
+        rc = avmListVersionList((AvmVersionListEntry *)out, max, &n);
         avmExit();
-        return -1;
     }
-    u32 count = 0;
-    rc = avmListVersionList(list, VLE_MAX, &count);
-    if (R_FAILED(rc) || count > VLE_MAX) {
-        vle_fail(err, errn, "Reading the version list", rc);
-        goto done;
-    }
-    uint64_t patch = (app & ~0xfffull) | 0x800;
-    AvmVersionListEntry *hit = NULL;
-    for (u32 i = 0; i < count && !hit; i++)
-        if (list[i].application_id == patch || list[i].application_id == app) hit = &list[i];
-    if (!hit) {
-        snprintf(err, errn, "This title has no version list entry. Nothing to change.");
-        goto done;
-    }
-    if (hit->version <= installed_version) {
-        ret = 0;   // already what the console thinks is latest
-        goto done;
-    }
-    // Keep the first list seen as the original; every change also keeps the list it replaces.
-    if (!version_list_backup_exists() && !vle_write(VLE_ORIGINAL, list, count)) {
-        snprintf(err, errn, "Backup to SD:%s failed. Nothing changed.", VLE_DIR);
-        goto done;
-    }
-    if (!vle_write(VLE_LATEST, list, count)) {
-        snprintf(err, errn, "Backup to SD:%s failed. Nothing changed.", VLE_DIR);
-        goto done;
-    }
-    time_t now = time(NULL);
-    struct tm tmv;
-    localtime_r(&now, &tmv);
-    char stamp[96];
-    snprintf(stamp, sizeof(stamp), VLE_DIR "/backup-%04d%02d%02d-%02d%02d%02d.bin", tmv.tm_year + 1900,
-             tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
-    if (!vle_write(stamp, list, count)) {
-        snprintf(err, errn, "Backup to SD:%s failed. Nothing changed.", VLE_DIR);
-        goto done;
-    }
-    hit->version = installed_version;
-    if (hit->required > installed_version) hit->required = installed_version;
-    if (vle_import(list, count, err, errn) != 0) goto done;
-    app_log("version list: %016llx now reports %u as latest (was %u)", (unsigned long long)patch,
-            installed_version, hit->version);
-    ret = 0;
-done:
-    free(list);
-    avmExit();
-    return ret;
+    *count = n;
+    return R_FAILED(rc) ? home_fail("read the version list", rc) : 0;
 }
 
-int version_list_restore(char *err, size_t errn) {
-    if (err && errn) err[0] = 0;
-    AvmVersionListEntry *e = NULL;
-    u32 count = 0;
-    if (!vle_read(VLE_ORIGINAL, &e, &count)) {
-        snprintf(err, errn, "No valid backup at SD:%s.", VLE_ORIGINAL);
-        return -1;
-    }
+int home_version_list_write(const VersionEntry *e, uint32_t count) {
     Result rc = avmInitialize();
-    if (R_FAILED(rc)) {
-        free(e);
-        return vle_fail(err, errn, "Opening avm", rc);
+    if (R_FAILED(rc)) return home_fail("open avm", rc);
+    AvmVersionListImporter imp;
+    rc = avmGetVersionListImporter(&imp);
+    if (R_SUCCEEDED(rc)) {
+        rc = avmVersionListImporterSetTimestamp(&imp, (u64)time(NULL));
+        if (R_SUCCEEDED(rc)) rc = avmVersionListImporterSetData(&imp, (const AvmVersionListEntry *)e, count);
+        if (R_SUCCEEDED(rc)) rc = avmVersionListImporterFlush(&imp);
+        avmVersionListImporterClose(&imp);
     }
-    int ret = vle_import(e, count, err, errn);
-    if (ret == 0) app_log("version list: restored %u entries from SD:%s", count, VLE_ORIGINAL);
     avmExit();
-    free(e);
-    return ret;
+    return R_FAILED(rc) ? home_fail("write the version list", rc) : 0;
 }
 
-// ---- HTTPS for the HOME name and icon downloads: the console's sockets, and its ssl service for TLS (its own list
-// of trusted CAs, which has the roots switchbrew.org and Nintendo's sites use). One request per connection
-// ("Connection: close"), the whole answer read, then its headers and body taken apart.
+// ---- HTTPS for the HOME name and icon downloads: sockets, the ssl service for TLS, one request per connection
 
 static bool g_net_up;
 
@@ -1375,7 +1207,6 @@ static bool split_url(const char *url, char *host, size_t hn, char *path, size_t
     return true;
 }
 
-// One GET: the whole answer (headers and body) in raw.
 // The IPv4 address of host from a public DNS server (Cloudflare's, then Google's), asked directly over UDP: for
 // the store page and its image only (titleinfo_host_policy), which the console's DNS (90DNS) does not resolve.
 static bool dns_public(const char *host, struct in_addr *out, char *err, size_t errn) {
@@ -1438,8 +1269,8 @@ static bool dns_public(const char *host, struct in_addr *out, char *err, size_t 
     return false;
 }
 
-static void https_report(const NetBuf *b, size_t max, HttpsProgressFn progress, void *user) {
-    if (!progress) return;
+static bool https_report(const NetBuf *b, size_t max, HttpsProgressFn progress, void *user) {
+    if (!progress) return true;
     size_t total = 0;
     const char *hend = strstr((const char *)b->p, "\r\n\r\n");
     if (hend) {
@@ -1450,11 +1281,27 @@ static void https_report(const NetBuf *b, size_t max, HttpsProgressFn progress, 
             if (len && len <= max) total = hlen + (size_t)len;
         }
     }
-    progress(b->n, total, user);
+    return progress(b->n, total, user);
 }
 
-static bool https_once(const char *host, const char *path, bool public_dns, const char *extra, NetBuf *raw,
-                       size_t max, HttpsProgressFn progress, void *user, char *err, size_t errn) {
+// A connect that gives up after 10 seconds.
+static bool connect_timed(int fd, const struct sockaddr_in *sa) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return false;
+    int r = connect(fd, (const struct sockaddr *)sa, sizeof(*sa));
+    if (r < 0 && errno == EINPROGRESS) {
+        struct pollfd p = {fd, POLLOUT, 0};
+        int e = 0;
+        socklen_t el = sizeof(e);
+        r = poll(&p, 1, 10000) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && !e ? 0 : -1;
+    }
+    return fcntl(fd, F_SETFL, fl) == 0 && r == 0;
+}
+
+// cut: the connection failed before the server closed it
+static bool https_once(const char *host, const char *path, bool public_dns, NetBuf *raw, bool *cut, size_t max,
+                       HttpsProgressFn progress, void *user, char *err, size_t errn) {
+    *cut = false;
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
@@ -1474,7 +1321,12 @@ static bool https_once(const char *host, const char *path, bool public_dns, cons
         freeaddrinfo(res);
     }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+    struct timeval tv = {15, 0};
+    if (fd >= 0) {
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+    if (fd < 0 || !connect_timed(fd, &sa)) {
         if (fd >= 0) close(fd);
         snprintf(err, errn, "%s could not be reached.", host);
         return false;
@@ -1503,7 +1355,7 @@ static bool https_once(const char *host, const char *path, bool public_dns, cons
         int rl = snprintf(req, sizeof(req),
                           "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: " TITLEINFO_USER_AGENT "\r\nAccept: "
                           TITLEINFO_ACCEPT "\r\nAccept-Language: " TITLEINFO_ACCEPT_LANGUAGE
-                          "\r\nConnection: close\r\n%s\r\n", path, host, extra ? extra : "");
+                          "\r\nConnection: close\r\n\r\n", path, host);
         if (rl < 0 || rl >= (int)sizeof(req)) rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
         u32 done = 0;
         for (int at = 0; R_SUCCEEDED(rc) && at < rl; at += (int)done) {
@@ -1514,7 +1366,11 @@ static bool https_once(const char *host, const char *path, bool public_dns, cons
         while (R_SUCCEEDED(rc)) {
             u32 got = 0;
             rc = sslConnectionRead(&c, chunk, sizeof(chunk), &got);
-            if (R_FAILED(rc) || !got) break;   // the server closed the connection: the end
+            if (R_FAILED(rc)) {
+                *cut = true;
+                break;
+            }
+            if (!got) break;   // the server closed the connection: the end
             if (raw->n + got > max + 65536) {
                 snprintf(err, errn, "The answer from %s is too large.", host);
                 raw->n = 0;
@@ -1525,7 +1381,11 @@ static bool https_once(const char *host, const char *path, bool public_dns, cons
                 raw->n = 0;
                 break;
             }
-            https_report(raw, max, progress, user);
+            if (!https_report(raw, max, progress, user)) {
+                snprintf(err, errn, "Stopped.");
+                raw->n = 0;
+                break;
+            }
         }
         ok = raw->n > 0;
         if (!ok && !err[0]) snprintf(err, errn, "%s sent nothing back.", host);
@@ -1558,8 +1418,8 @@ static const char *header_value(const char *headers, const char *name, char *out
     return NULL;
 }
 
-bool plat_https_get(const char *url, const char *headers, uint8_t **out, size_t *n, size_t max,
-                    HttpsProgressFn progress, void *user, char *err, size_t errn) {
+bool plat_https_get(const char *url, uint8_t **out, size_t *n, size_t max, HttpsProgressFn progress, void *user,
+                    char *err, size_t errn) {
     *out = NULL;
     *n = 0;
     if (errn) err[0] = 0;
@@ -1577,7 +1437,8 @@ bool plat_https_get(const char *url, const char *headers, uint8_t **out, size_t 
             return false;
         }
         NetBuf raw = {0};
-        if (!https_once(host, path, policy == TITLEINFO_HOST_STORE, headers, &raw, max, progress, user, err, errn)) {
+        bool cut = false;
+        if (!https_once(host, path, policy == TITLEINFO_HOST_STORE, &raw, &cut, max, progress, user, err, errn)) {
             free(raw.p);
             return false;
         }
@@ -1594,7 +1455,8 @@ bool plat_https_get(const char *url, const char *headers, uint8_t **out, size_t 
         size_t blen = raw.n - (size_t)(body - raw.p);
         char val[1100];
         if (status >= 300 && status < 400 && header_value(headers, "Location", val, sizeof(val))) {
-            if (val[0] == '/') snprintf(cur, sizeof(cur), "https://%s%s", host, val);
+            if (val[0] == '/' && val[1] == '/') snprintf(cur, sizeof(cur), "https:%s", val);
+            else if (val[0] == '/') snprintf(cur, sizeof(cur), "https://%s%s", host, val);
             else snprintf(cur, sizeof(cur), "%s", val);
             free(raw.p);
             continue;
@@ -1627,9 +1489,9 @@ bool plat_https_get(const char *url, const char *headers, uint8_t **out, size_t 
                 if (at > blen) ok = false;
             }
         } else {
-            unsigned long long len = header_value(headers, "Content-Length", val, sizeof(val)) ? strtoull(val, NULL, 10)
-                                                                                                : blen;
-            if (len > blen || len > max) ok = false;
+            bool sized = header_value(headers, "Content-Length", val, sizeof(val));
+            unsigned long long len = sized ? strtoull(val, NULL, 10) : blen;
+            if (len > blen || len > max || (cut && !sized)) ok = false;
             else ok = netbuf_put(&res, body, (size_t)len);
         }
         free(raw.p);

@@ -361,7 +361,7 @@ bool titleinfo_fetch_name(uint64_t id, char *out, size_t outn, HttpsProgressFn p
     page_url(id, url, sizeof(url));
     uint8_t *page = NULL;
     size_t n = 0;
-    if (!plat_https_get(url, NULL, &page, &n, PAGE_MAX, progress, user, err, errn)) return false;
+    if (!plat_https_get(url, &page, &n, PAGE_MAX, progress, user, err, errn)) return false;
     char *text = realloc(page, n + 1);
     if (!text) {
         free(page);
@@ -385,7 +385,7 @@ bool titleinfo_fetch_icon(uint64_t id, uint8_t **jpeg, size_t *jn, char *publish
     snprintf(url, sizeof(url), "https://ec.nintendo.com/apps/%016llx/US", (unsigned long long)(id & ~0xfffull));
     uint8_t *page = NULL;
     size_t n = 0;
-    if (!plat_https_get(url, NULL, &page, &n, PAGE_MAX, progress, user, err, errn)) return false;
+    if (!plat_https_get(url, &page, &n, PAGE_MAX, progress, user, err, errn)) return false;
     char *text = realloc(page, n + 1);
     if (!text) {
         free(page);
@@ -403,7 +403,7 @@ bool titleinfo_fetch_icon(uint64_t id, uint8_t **jpeg, size_t *jn, char *publish
     // its image, at 384 x 384: kept as it comes when the store gave a 384 x 384 baseline JPEG, otherwise
     // Lanczos-3 down to 384 x 384 (so it is not compressed twice when the size is already right)
     uint8_t *img = NULL;
-    if (!plat_https_get(image, NULL, &img, &n, ICON_MAX, progress, user, err, errn)) return false;
+    if (!plat_https_get(image, &img, &n, ICON_MAX, progress, user, err, errn)) return false;
     if (baseline_jpeg_of_size(img, n, TITLEINFO_ICON_SIZE)) {
         *jpeg = img;
         *jn = n;

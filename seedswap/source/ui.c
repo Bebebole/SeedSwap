@@ -45,7 +45,7 @@ static const Color SEL_RING[] = {HEX(0x3ddc97), HEX(0x40d9c6), HEX(0x4cc3ff), HE
 #define SEL_RING_N ((int)(sizeof(SEL_RING) / sizeof(*SEL_RING)))
 
 enum { TAB_LIBRARY, TAB_CONVERT, TAB_HOME, TAB_SAVES, TAB_MODS, TAB_LOG, TAB_COUNT };
-static const char *TAB_NAMES[TAB_COUNT] = {"Library", "Convert", "Home", "Saves", "Mods", "Log"};
+static const char *TAB_NAMES[TAB_COUNT] = {"Library", "Convert", "HOME", "Saves", "Mods", "Log"};
 typedef enum { DLG_NONE, DLG_CONFIRM, DLG_MESSAGE, DLG_PROGRESS, DLG_CHOOSE, DLG_USERS, DLG_HOSTS, DLG_HOMESTYLE,
                DLG_ICONS, DLG_HOME_PICK, DLG_HOME_ACTION } DlgKind;
 typedef enum {
@@ -121,7 +121,8 @@ static struct {
     int home_pick[MAX_NSPS], home_pick_count, home_pick_sel, home_pick_top;
     bool home_pick_added[MAX_NSPS];
     int home_action_sel;
-    bool home_remove_prompt;  // the add-to-HOME dialog's checkbox
+    bool home_remove_prompt;  // Add to HOME also hides the update notice (Y)
+    bool vl_hidden;           // SeedSwap has hidden update notices (home_updates_hidden)
     size_t home_confirm_len;
     VfsEntry *icons;          // the icon picker (DLG_ICONS): pictures in SS_ROOT/icons
     int icon_count, icon_sel, icon_top;
@@ -373,6 +374,7 @@ static void reload(void) {
     U.sel[TAB_LIBRARY] = i >= 0 ? i : (lib_active(&U.lib) >= 0 ? lib_active(&U.lib) : 0);
     U.nsp_count = nsp_scan(U.nsps, MAX_NSPS);
     U.home_count = home_list(U.home_installs, HOME_MAX_INSTALLS);
+    U.vl_hidden = home_updates_hidden();
     if (U.sel[TAB_HOME] >= U.home_count + 1) U.sel[TAB_HOME] = U.home_count ? U.home_count - 1 : 0;
     bool named = false;   // a dump whose file name gives no name: the console's name for the game
     for (int i = 0; i < U.nsp_count; i++) {
@@ -423,7 +425,6 @@ static void open_hosts(void);
 
 void ui_init(void) {
     memset(&U, 0, sizeof(U));
-    U.home_remove_prompt = true;
     reload();
     U.auto_compat = true;
     if (!U.lib.play_user_set) {   // first start (or the play user is gone): ask who plays
@@ -527,7 +528,7 @@ static void draw_dialog(void) {
         snprintf(title[0], sizeof(title[0]), "Download the name and icon");
         snprintf(sub[0], sizeof(sub[0]), "Name from switchbrew.org; icon from Nintendo's US store page");
         snprintf(title[1], sizeof(title[1]), "Name: %s", U.hs_name[0] ? U.hs_name : U.hs_dump_name);
-        snprintf(sub[1], sizeof(sub[1]), "%s", U.hs_name[0] ? U.hs_name_from : "The dump's. A: type one");
+        snprintf(sub[1], sizeof(sub[1]), "%s", U.hs_name[0] ? U.hs_name_from : "From the dump. A: type a name");
         snprintf(title[2], sizeof(title[2]), "Icon: %s", U.hs_icon ? U.hs_icon_from : "SeedSwap's own");
         snprintf(sub[2], sizeof(sub[2]), "A: a picture from SD:%s/" TITLEINFO_ICON_DIR_NAME, SS_ROOT);
         snprintf(title[3], sizeof(title[3]), "Continue");
@@ -595,9 +596,8 @@ static void draw_dialog(void) {
         return;
     }
     if (U.dlg == DLG_HOME_ACTION) {
-        const char *labels[2] = {"Remove from home", "Remove update prompt"};
-        const char *subs[2] = {"Take it off the HOME menu. Its save is kept.",
-                               "Make the console think the installed version is the latest."};
+        const char *labels[2] = {"Remove from HOME", "Hide the update notice"};
+        const char *subs[2] = {"Its save there is kept.", "HOME stops asking to update it."};
         for (int i = 0; i < 2; i++) {
             Rect row = {r.x + pad, y + 32 + 58 * i, w - pad * 2, 52};
             card_row(row, i == U.home_action_sel, false);
@@ -691,8 +691,8 @@ static void draw_dialog(void) {
                        : U.act == ACT_DLC_REMOVE ? "Remove" : U.act == ACT_COMPAT_REVERT ? "Remove"
                        : U.act == ACT_CONVERT ? (U.plan.programs[U.plan_prog].library >= 0 ? "Update" : "Convert")
                        : U.act == ACT_HOME_ADD ? (U.home_ours ? "Add again" : "Add")
-                       : U.act == ACT_HOME_REMOVE || U.act == ACT_HOME_UPDATE_PROMPT ? "Remove"
-                       : U.act == ACT_HOME_RESTORE_LIST ? "Restore"
+                       : U.act == ACT_HOME_REMOVE ? "Remove" : U.act == ACT_HOME_UPDATE_PROMPT ? "Hide"
+                       : U.act == ACT_HOME_RESTORE_LIST ? "Undo"
                        : U.act == ACT_DELETE_DUMPS || U.act == ACT_DELETE_GAME ? "Delete"
                        : U.act == ACT_SET_USER ? "Choose"
                        : U.act == ACT_ADD_HOST ? "Set up" : U.act == ACT_MOVE ? "Move"
@@ -715,7 +715,7 @@ static void draw_dialog(void) {
             hint(bx, by, "X", "Remove");
         }
         if (U.act == ACT_HOME_ADD) {
-            const char *lbl = U.home_remove_prompt ? "Remove update prompt: On" : "Remove update prompt: Off";
+            const char *lbl = U.home_remove_prompt ? "Hide update notice: On" : "Hide update notice: Off";
             bx -= 28 + hint_w("Y", lbl);
             hint(bx, by, "Y", lbl);
         }
@@ -800,6 +800,19 @@ static const char *home_start_note(void) {
         : "It starts only while kaiHEN is running. After each kaiHEN start, open SeedSwap once first.";
 }
 
+// With "Hide update notice" on, after Add to HOME: what to add to its message.
+static void hide_notice(const HomeInstall *res, char *out, size_t n) {
+    char e2[300];
+    out[0] = 0;
+    if (!U.home_remove_prompt) return;
+    if (home_hide_update(res->app_id, res->version, e2, sizeof(e2))) {
+        snprintf(out, n, " Its update notice is hidden.");
+    } else {
+        app_log("ERROR HOME: the update notice of %016llx is not hidden: %s", (unsigned long long)res->app_id, e2);
+        snprintf(out, n, "\n\nIts update notice is not hidden: %s", e2);
+    }
+}
+
 static float g_step_from, g_step_to;
 static bool step_progress(float frac, const char *text) {
     return home_progress(frac < 0 ? -1.0f : g_step_from + (g_step_to - g_step_from) * frac, text);
@@ -840,12 +853,8 @@ static void home_add_nup(void) {
         message(C_BAD, "Not added", "It couldn't be put on HOME: %s%s", err, convert ? "\n\nThe game is in the library." : "");
         goto out;
     }
-    if (U.home_remove_prompt) {
-        char e2[200];
-        if (version_list_hide_update(res.app_id, res.version, e2, sizeof(e2)) == 0)
-            app_log("HOME: update prompt hidden for %016llx", (unsigned long long)res.app_id);
-        else app_log("HOME: update prompt not hidden for %016llx: %s", (unsigned long long)res.app_id, e2);
-    }
+    char hidden[400];
+    hide_notice(&res, hidden, sizeof(hidden));
     // 3. the installed game as a host, 4. its library copy switched in
     progress_cb(0.98f, "Switching the game in");
     int hi = hosts_find(&L->hs, app);
@@ -860,8 +869,7 @@ static void home_add_nup(void) {
     if (gi < 0) snprintf(err, sizeof(err), "The game isn't in the library.");
     ok = gi >= 0 && (L->games[gi].active || lib_switch(L, gi, progress_cb, err, sizeof(err)));
     reload();
-    if (ok) message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. %s%s", name, home_start_note(),
-                    U.home_remove_prompt ? " Its update prompt is hidden too." : "");
+    if (ok) message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. %s%s", name, home_start_note(), hidden);
     else message(C_WARN, "On HOME, not ready", "%s is on HOME, but its files couldn't be switched in: %s\n\nChoose it in "
                  "Hosts (-) and switch the game in.", name, err);
 out:
@@ -1095,22 +1103,17 @@ static void run_action(void) {
         bool ok = home_install(U.home_base, U.home_update[0] ? U.home_update : NULL, U.keys_path, home_progress, &res, err,
                                sizeof(err));
         plat_keep_awake(false);
-        if (ok && U.home_remove_prompt) {
-            char e2[200];
-            if (version_list_hide_update(res.app_id, res.version, e2, sizeof(e2)) == 0)
-                app_log("HOME: update prompt hidden for %016llx", (unsigned long long)res.app_id);
-            else app_log("HOME: update prompt not hidden for %016llx: %s", (unsigned long long)res.app_id, e2);
-        }
+        char hidden[400] = "";
+        if (ok) hide_notice(&res, hidden, sizeof(hidden));
         reload();
         if (!ok) message(C_BAD, "Not added", "%s", err);
         else message(C_ACCENT, "Added to HOME", "%s is on the HOME menu. %s\n\nIt has its own save there, separate "
-                     "from SeedSwap's.%s", res.name, home_start_note(),
-                     U.home_remove_prompt ? " Its update prompt is hidden too." : "");
+                     "from SeedSwap's.%s", res.name, home_start_note(), hidden);
         break;
     }
     case ACT_HOME_REMOVE: {
         home_stub_drop();
-        if (U.home_nup[0]) {
+        if (U.home_nup[0] || hosts_find(&U.lib.hs, U.home.app_id) >= 0) {   // its own host: files back first
             home_remove_nup();
             break;
         }
@@ -1123,21 +1126,20 @@ static void run_action(void) {
         break;
     }
     case ACT_HOME_UPDATE_PROMPT: {
-        begin_progress("Removing the update prompt");
-        int rc = version_list_hide_update(U.home.app_id, U.home.version, err, sizeof(err));
+        begin_progress("Hiding the update notice");
+        bool ok = home_hide_update(U.home.app_id, U.home.version, err, sizeof(err));
         reload();
-        if (rc == 0)
-            message(C_ACCENT, "Update prompt removed", "%s now reports version %u as its latest.", U.home.name,
-                    U.home.version);
-        else message(C_BAD, "Not changed", "%s", err);
+        if (ok) message(C_ACCENT, "Update notice hidden", "No update notice for %s now.", U.home.name);
+        else message(C_BAD, "Not hidden", "%s", err);
         break;
     }
     case ACT_HOME_RESTORE_LIST: {
-        begin_progress("Restoring the version list");
-        int rc = version_list_restore(err, sizeof(err));
+        begin_progress("Showing update notices again");
+        int undone = home_show_updates(err, sizeof(err));
         reload();
-        if (rc == 0) message(C_ACCENT, "Version list restored", "The original update list is back.");
-        else message(C_BAD, "Not restored", "%s", err);
+        if (undone >= 0) message(C_ACCENT, "Update notices back", "HOME offers updates again for the games "
+                                 "SeedSwap hid them for (%d).", undone);
+        else message(C_BAD, "Not changed", "%s", err);
         break;
     }
     case ACT_MODS_APPLY: if (row_kaihen(U.act_arg)) {
@@ -2095,12 +2097,12 @@ static void home_style_open(int nsp) {
     home_style_show();
 }
 
-static void https_progress(size_t bytes, size_t total, void *user) {
+static bool https_progress(size_t bytes, size_t total, void *user) {
     const char *what = user ? (const char *)user : "Downloading";
     char text[128];
     if (total) snprintf(text, sizeof(text), "%s: %zu%%", what, bytes * 100 / total);
     else snprintf(text, sizeof(text), "%s: %zu KB", what, bytes / 1024);
-    progress_cb(total ? (float)bytes / (float)total : -1.0f, text);
+    return home_progress(total ? (float)bytes / (float)total : -1.0f, text);
 }
 
 static void home_style_download(void) {
@@ -2119,10 +2121,10 @@ static void home_style_download(void) {
     }
     if (publisher[0]) snprintf(U.hs_publisher, sizeof(U.hs_publisher), "%s", publisher);
     if (got_icon) hs_icon_set(jpeg, jn, "from Nintendo's store");
-    if (got_name && got_icon) snprintf(U.hs_status, sizeof(U.hs_status), "Downloaded the name and the icon.");
-    else if (got_name) snprintf(U.hs_status, sizeof(U.hs_status), "Downloaded the name. No icon: %s", ierr);
-    else if (got_icon) snprintf(U.hs_status, sizeof(U.hs_status), "Downloaded the icon. No name (the dump's is used): %s", nerr);
-    else snprintf(U.hs_status, sizeof(U.hs_status), "Nothing downloaded. %s", nerr);
+    if (got_name && got_icon) U.hs_status[0] = 0;
+    else if (got_name) snprintf(U.hs_status, sizeof(U.hs_status), "No icon: %s", ierr);
+    else if (got_icon) snprintf(U.hs_status, sizeof(U.hs_status), "No name: %s", nerr);
+    else snprintf(U.hs_status, sizeof(U.hs_status), "Nothing downloaded: %s", nerr);
     app_log("HOME name and icon for %016llx: name %s, icon %s", (unsigned long long)U.hs_id,
             got_name ? U.hs_name : nerr, got_icon ? "downloaded" : ierr);
     home_style_show();
@@ -2191,13 +2193,12 @@ static void home_offer_go(void);
 static void home_add_checkbox(void) {
     U.home_confirm_len = strlen(U.dlg_body);
     snprintf(U.dlg_body + U.home_confirm_len, sizeof(U.dlg_body) - U.home_confirm_len,
-             "\n\nY: Remove update prompt: %s\nIf the version being installed is not the latest update, you can toggle "
-             "remove update prompt to remove the update nag when launching the game.",
-             U.home_remove_prompt ? "On" : "Off");
+             "\n\nHide its update notice (Y): %s. Turn it on when this isn't the newest update.",
+             U.home_remove_prompt ? "on" : "off");
 }
 
-// X on a game dump in the Convert tab: the game installed as a console title with its own HOME icon. A .nup first
-// gets its name and icon chosen.
+// A dump picked on the HOME page: the game installed as a console title with its own HOME icon. A .nup first gets
+// its name and icon chosen.
 static void home_offer(void) {
     const NspInfo *n = &U.nsps[U.sel[TAB_CONVERT]];
     if (!n->inspected) nsp_inspect(&U.nsps[U.sel[TAB_CONVERT]]);
@@ -2291,12 +2292,6 @@ static void home_offer_go(void) {
 
 // ---- Home: the games SeedSwap installed on the HOME menu
 
-static int home_game_index(uint64_t id) {
-    for (int i = 0; i < U.lib.count; i++)
-        if (U.lib.games[i].title_id == id) return i;
-    return -1;
-}
-
 static bool home_added_title(uint64_t id) {
     uint64_t base = nsp_base_id(id);
     for (int i = 0; i < U.home_count; i++)
@@ -2306,11 +2301,17 @@ static bool home_added_title(uint64_t id) {
 
 static void home_add_open(void) {
     U.home_pick_count = 0;
+    int unread = 0;
+    for (int i = 0; i < U.nsp_count; i++) unread += !U.nsps[i].inspected;
+    if (unread > 4) begin_progress("Reading the dumps");
     // unadded games first, the ones already on HOME last (still selectable)
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < U.nsp_count && U.home_pick_count < MAX_NSPS; i++) {
             NspInfo *n = &U.nsps[i];
-            if (!n->inspected) nsp_inspect(n);
+            if (!n->inspected) {
+                if (unread > 4) progress_cb((float)i / (float)U.nsp_count, n->file);
+                nsp_inspect(n);
+            }
             if (!n->ok || n->kind == NSP_DLC) continue;
             bool added = home_added_title(n->title_id);
             if (added != (pass == 1)) continue;
@@ -2325,7 +2326,7 @@ static void home_add_open(void) {
     U.home_pick_sel = U.home_pick_top = 0;
     U.dlg = DLG_HOME_PICK;
     U.dlg_color = C_ACCENT;
-    snprintf(U.dlg_title, sizeof(U.dlg_title), "Add a game to home");
+    snprintf(U.dlg_title, sizeof(U.dlg_title), "Add a game to HOME");
 }
 
 static void home_choose(void) {
@@ -2354,12 +2355,12 @@ static void draw_home(void) {
             gfx_round((Rect){r.x + 14, r.y + 12, 64, 64}, 12, tint(C_ACCENT, 38));
             gfx_fill((Rect){r.x + 42, r.y + 27, 8, 34}, C_ACCENT);
             gfx_fill((Rect){r.x + 29, r.y + 40, 34, 8}, C_ACCENT);
-            gfx_text(FONT_BODY_BOLD, r.x + 94, r.y + 16, C_TEXT, "Add a game to home");
-            gfx_text(FONT_SMALL, r.x + 94, r.y + 46, C_DIM, "Choose a game from Convert");
+            gfx_text(FONT_BODY_BOLD, r.x + 94, r.y + 16, C_TEXT, "Add a game to HOME");
+            gfx_text(FONT_SMALL, r.x + 94, r.y + 46, C_DIM, "Pick a dump on the SD card");
             continue;
         }
         const HomeInstall *h = &U.home_installs[i];
-        int gi = home_game_index(h->app_id);
+        int gi = game_by_title(h->app_id);
         if (gi >= 0) game_icon(&U.lib.games[gi], (Rect){r.x + 14, r.y + 12, 64, 64}, false);
         else {
             gfx_round((Rect){r.x + 14, r.y + 12, 64, 64}, 12, tint(C_ACCENT, 28));
@@ -2380,15 +2381,13 @@ static void draw_home(void) {
     panel(d);
     int x = d.x + 20, y = d.y + 20, w = d.w - 40;
     if (U.sel[TAB_HOME] >= U.home_count) {
-        gfx_text(FONT_TITLE, x, y, C_TEXT, "Home");
-        gfx_text_wrap(FONT_BODY, x, y + 54, w, 6, C_DIM,
-                      "Games SeedSwap put on the HOME menu. Press A on \"Add a game to home\" to choose a game from "
-                      "Convert. A game already here can be removed, or its update notice can be hidden.");
+        gfx_text(FONT_TITLE, x, y, C_TEXT, "HOME");
+        gfx_text_wrap(FONT_BODY, x, y + 54, w, 6, C_DIM, "Games SeedSwap put on the HOME menu.");
         return;
     }
     const HomeInstall *h = &U.home_installs[U.sel[TAB_HOME]];
     y += gfx_text_wrap(FONT_TITLE, x, y, w, 2, C_TEXT, h->name);
-    int gi = home_game_index(h->app_id);
+    int gi = game_by_title(h->app_id);
     const char *ver = h->display_version[0] ? h->display_version
                       : gi >= 0 && U.lib.games[gi].version[0] ? U.lib.games[gi].version : "";
     char v[200];
@@ -2406,8 +2405,6 @@ static void draw_home(void) {
         info_row(x, y, w, "Signature", h->signer, C_TEXT);
         y += INFO_H;
     }
-    notice_bottom(d.x + 20, d.y + d.h - 20, d.w - 40, C_ACCENT, "A",
-                  "Choose: remove it from HOME, or hide its update notice.");
 }
 
 static void convert_activate(void) {
@@ -2827,8 +2824,8 @@ void ui_draw(void) {
     case TAB_HOME: {
         draw_home();
         const char *a = U.sel[TAB_HOME] >= U.home_count ? "Add" : "Choose";
-        if (version_list_backup_exists()) {
-            Hint h[] = {{"A", a}, {"Y", "Restore list"}, {"LR", "Pages"}, {"+", "Exit"}};
+        if (U.vl_hidden) {
+            Hint h[] = {{"A", a}, {"Y", "Show update notices"}, {"LR", "Pages"}, {"+", "Exit"}};
             draw_footer(h, 4);
         } else {
             Hint h[] = {{"A", a}, {"LR", "Pages"}, {"+", "Exit"}};
@@ -2940,9 +2937,19 @@ bool ui_input(uint64_t b) {
         int dy = (b & BTN_DOWN ? 1 : 0) - (b & BTN_UP ? 1 : 0);
         if (dy) U.home_action_sel = (U.home_action_sel + dy + 2) % 2;
         if (b & BTN_A) {
-            U.dlg = DLG_NONE;
-            U.act = U.home_action_sel == 0 ? ACT_HOME_REMOVE : ACT_HOME_UPDATE_PROMPT;
-            run_action();
+            bool rm = U.home_action_sel == 0;
+            U.act = rm ? ACT_HOME_REMOVE : ACT_HOME_UPDATE_PROMPT;
+            U.dlg = DLG_CONFIRM;
+            U.dlg_color = rm ? C_WARN : C_ACCENT;
+            if (rm) {
+                snprintf(U.dlg_title, sizeof(U.dlg_title), "Remove %s from HOME?", U.home.name);
+                snprintf(U.dlg_body, sizeof(U.dlg_body), "Its save there is kept.%s",
+                         hosts_find(&U.lib.hs, U.home.app_id) >= 0 ? " Its files go back to the library." : "");
+            } else {
+                snprintf(U.dlg_title, sizeof(U.dlg_title), "Hide the update notice of %s?", U.home.name);
+                snprintf(U.dlg_body, sizeof(U.dlg_body), "The console then takes version %u as the newest, so HOME "
+                         "stops asking to update it. Y on the HOME page undoes it.", U.home.version);
+            }
         } else if (b & BTN_B) U.dlg = DLG_NONE;
         return true;
     }
@@ -2988,8 +2995,16 @@ bool ui_input(uint64_t b) {
         }
     }
     if (b & BTN_PLUS) return false;
-    if (b & (BTN_L | BTN_ZL)) { U.tab = (U.tab + TAB_COUNT - 1) % TAB_COUNT; if (U.tab == TAB_LOG) load_log(); }
-    if (b & (BTN_R | BTN_ZR)) { U.tab = (U.tab + 1) % TAB_COUNT; if (U.tab == TAB_LOG) load_log(); }
+    if (b & (BTN_L | BTN_ZL)) {
+        U.tab = (U.tab + TAB_COUNT - 1) % TAB_COUNT;
+        if (!ADD_TO_HOME && U.tab == TAB_HOME) U.tab--;
+        if (U.tab == TAB_LOG) load_log();
+    }
+    if (b & (BTN_R | BTN_ZR)) {
+        U.tab = (U.tab + 1) % TAB_COUNT;
+        if (!ADD_TO_HOME && U.tab == TAB_HOME) U.tab++;
+        if (U.tab == TAB_LOG) load_log();
+    }
     if ((b & (BTN_L | BTN_ZL | BTN_R | BTN_ZR)) && U.tab == TAB_MODS) U.mods_loaded = false;
     int dy = (b & BTN_DOWN ? 1 : 0) - (b & BTN_UP ? 1 : 0);
     if (U.tab == TAB_LOG) {
@@ -3017,13 +3032,12 @@ bool ui_input(uint64_t b) {
     else if (U.tab == TAB_LIBRARY && (b & BTN_MINUS)) open_hosts();
     if (U.tab == TAB_CONVERT && (b & BTN_A) && U.nsp_count) convert_activate();
     if (U.tab == TAB_HOME && (b & BTN_A)) home_choose();
-    if (U.tab == TAB_HOME && (b & BTN_Y) && version_list_backup_exists()) {
+    if (U.tab == TAB_HOME && (b & BTN_Y) && U.vl_hidden) {
         U.dlg = DLG_CONFIRM;
         U.act = ACT_HOME_RESTORE_LIST;
         U.dlg_color = C_WARN;
-        snprintf(U.dlg_title, sizeof(U.dlg_title), "Restore the version list?");
-        snprintf(U.dlg_body, sizeof(U.dlg_body),
-                 "Put the original update list back from SD:/config/version-list-editor/backup-original.bin?");
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Show update notices again?");
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "HOME offers updates again for the games SeedSwap hid them for.");
         return true;
     }
     if (U.tab == TAB_MODS && (b & BTN_A)) mods_toggle();

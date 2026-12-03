@@ -106,8 +106,8 @@ typedef struct {
     Donor donor;       // a Switch 2 game stored in clear: whose signature it starts with (npdm NULL: none needed)
 } Job;
 
-static bool exefs_npdm(Nca *n, uint8_t **out, size_t *size);
-static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size_t whyn);
+static bool exefs_npdm(Nca *n, uint8_t **out, size_t *size, uint64_t *room);
+static bool find_donor(const uint8_t *game, size_t gn, uint64_t room, Donor *d, char *why, size_t whyn);
 
 // Games on HOME need signature patches: FS then opens an NCA whose header fails its signature check, and a
 // Switch 2 game dumped in the Switch 1 format with the content attributes Switch 2 content has. They come from
@@ -353,16 +353,17 @@ static bool job_open(const char *base_path, const char *update_path, const char 
             memset(&n, 0, sizeof(n));
             uint8_t *npdm = NULL;
             size_t nn = 0;
+            uint64_t room = 0;
             char why[300];
             bool opened = nca_open(it->pkg, it->entry, &n, e2, sizeof(e2));
-            bool read = opened && exefs_npdm(&n, &npdm, &nn);
+            bool read = opened && exefs_npdm(&n, &npdm, &nn, &room);
             if (opened) nca_close(&n);
             if (!read) {
                 snprintf(err, errn, "The game's main.npdm can't be read.");
                 job_close(j);
                 return false;
             }
-            bool found = find_donor(npdm, nn, &j->donor, why, sizeof(why));
+            bool found = find_donor(npdm, nn, room, &j->donor, why, sizeof(why));
             free(npdm);
             if (!found) {
                 snprintf(err, errn, "%s", why);
@@ -404,7 +405,9 @@ static bool write_ini(const Job *j, bool complete) {
     char *t = malloc(cap), line[64];
     if (!t) return false;
     const HomeInstall *in = &j->info;
-    snprintf(t, cap, "app=%016llx\nversion=%u\ndisplay_version=%s\nname=%s\nsigner=%s\ncomplete=%d\ncontents=%d\nbytes=%lld\nconverted=%d\ncode_infos=%d\n",
+    snprintf(t, cap,
+             "app=%016llx\nversion=%u\ndisplay_version=%s\nname=%s\nsigner=%s\ncomplete=%d\ncontents=%d\nbytes=%lld\n"
+             "converted=%d\ncode_infos=%d\n",
              (unsigned long long)in->app_id, in->version, in->display_version, in->name, in->signer, complete ? 1 : 0,
              in->contents, (long long)in->bytes, in->converted, in->code_infos);
     for (int i = 0; i < j->meta_count; i++) {
@@ -436,7 +439,8 @@ static bool parse_install(const char *text, HomeInstall *out) {
     if (!ini_get(text, "app", v, sizeof(v))) return false;
     out->app_id = strtoull(v, NULL, 16);
     out->version = (uint32_t)ini_get_i64(text, "version", 0);
-    if (ini_get(text, "display_version", v, sizeof(v))) snprintf(out->display_version, sizeof(out->display_version), "%s", v);
+    if (ini_get(text, "display_version", v, sizeof(v)))
+        snprintf(out->display_version, sizeof(out->display_version), "%s", v);
     if (ini_get(text, "name", v, sizeof(v))) snprintf(out->name, sizeof(out->name), "%s", v);
     if (ini_get(text, "signer", v, sizeof(v))) snprintf(out->signer, sizeof(out->signer), "%s", v);
     out->complete = ini_get_i64(text, "complete", 0) == 1;
@@ -875,10 +879,11 @@ static bool exefs_file(Nca *n, NcaSection *s, const char *name, uint64_t *at, ui
     return ok && found;
 }
 
-static bool exefs_npdm(Nca *n, uint8_t **out, size_t *size) {
+// room (optional): the bytes main.npdm may grow to.
+static bool exefs_npdm(Nca *n, uint8_t **out, size_t *size, uint64_t *room) {
     NcaSection s;
     uint64_t at, sz;
-    if (!exefs_file(n, &s, "main.npdm", &at, &sz, NULL, NULL) || sz < 0x80 || sz > 0x4000) return false;
+    if (!exefs_file(n, &s, "main.npdm", &at, &sz, room, NULL) || sz < 0x80 || sz > 0x4000) return false;
     uint8_t *b = malloc((size_t)sz);
     if (!b || !nca_section_read(n, &s, at, b, (size_t)sz) || memcmp(b, "META", 4)) {
         free(b);
@@ -926,9 +931,10 @@ static uint32_t aci_pack(const uint8_t *aci, uint32_t n, uint8_t *out, uint32_t 
     return o;
 }
 
-// A Switch 2 host SeedSwap knows whose signed ACID covers the game's NPDM (its ACID may be larger: donor_npdm
-// moves the game's ACI0 after it). False with a sentence in why.
-static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size_t whyn) {
+// A Switch 2 host SeedSwap knows whose signed ACID covers the game's NPDM: one with an ACID of the same size first,
+// else a larger one when main.npdm has room to grow (room: donor_npdm moves the game's ACI0 after it). False with
+// a sentence in why.
+static bool find_donor(const uint8_t *game, size_t gn, uint64_t room, Donor *d, char *why, size_t whyn) {
     memset(d, 0, sizeof(*d));
     VfsEntry *ents = NULL;
     int count = 0, seen = 0;
@@ -938,7 +944,10 @@ static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size
         return false;
     }
     if (vfs_list(VFS_SD, HOSTS_DIR, &ents, &count) != 0) count = 0;
-    for (int i = 0; i < count && !d->npdm; i++) {
+    uint64_t aci_size = rd32(game + 0x74);
+    for (int k = 0; k < 2 * count && !d->npdm; k++) {
+        int i = k % count;
+        bool same = k < count;
         uint64_t id;
         if (!ents[i].is_dir || !hex_id(ents[i].name, &id) || (id >> 56) != 0x04) continue;
         char p[160], w[200] = "";
@@ -949,9 +958,12 @@ static bool find_donor(const uint8_t *game, size_t gn, Donor *d, char *why, size
         bool ok = read_blob(VFS_SD, p, 0x4000, (void **)&npdm, &n);
         snprintf(p, sizeof(p), "%s/%s/codeinfo.bin", HOSTS_DIR, ents[i].name);
         ok = ok && read_blob(VFS_SD, p, 0x1000, (void **)&info, &in) && in == 0x1a4;
-        if (ok) seen++;
+        if (ok && same) seen++;
         ok = ok && npdm_acid_key_bits(npdm, n) == 3072 && npdm_host_ok(npdm, n, id, info, in, w, sizeof(w)) &&
-             acid_range(npdm, n, &off, &size) && off == goff && size >= gsize;
+             acid_range(npdm, n, &off, &size) && off == goff &&
+             (same ? size == gsize
+                   : size > gsize && (((uint64_t)off + size + 3) & ~3ull) + aci_size <= room &&
+                         (((uint64_t)off + size + 3) & ~3ull) + aci_size <= 0x4000u + STAGE_NPDM_PAD);
         if (ok) {
             PolicyLine pol[12];
             int np = stage_policy(game, gn, npdm, n, 0, ents[i].name, pol, 12);
@@ -1636,4 +1648,132 @@ done:
     job_close(j);
     free(j);
     return ok;
+}
+
+// ---- the console's version list
+
+#define VL_MAX 0x10000u
+#define VL_MAGIC 0x31454c56u   // "VLE1", the backup format of version-list-editor.nro
+
+static void vl_path(char *out, size_t n, const char *name) { snprintf(out, n, "%s/version-list/%s", SS_CONFIG, name); }
+
+static bool vl_backup(const char *name, const VersionEntry *e, uint32_t count) {
+    char p[SS_PATH_MAX + 64];
+    vl_path(p, sizeof(p), "");
+    mkdirs(VFS_SD, p);
+    vl_path(p, sizeof(p), name);
+    size_t n = 8 + (size_t)count * sizeof(*e);
+    uint8_t *b = malloc(n);
+    if (!b) return false;
+    wr32(b, VL_MAGIC);
+    wr32(b + 4, count);
+    memcpy(b + 8, e, (size_t)count * sizeof(*e));
+    bool ok = false;
+    if (vfs_stat(VFS_SD, p, NULL, NULL) == 0) vfs_delete(VFS_SD, p);
+    VfsFile *f = vfs_create(VFS_SD, p, (int64_t)n) == 0 ? vfs_open(VFS_SD, p, true) : NULL;
+    if (f) {
+        ok = vfs_write(f, 0, b, n) == 0 && vfs_flush(f) == 0;
+        vfs_close(f);
+    }
+    free(b);
+    return ok;
+}
+
+static VersionEntry *vl_read(uint32_t *count, char *err, size_t errn) {
+    VersionEntry *list = malloc((size_t)VL_MAX * sizeof(*list));
+    if (!list) {
+        snprintf(err, errn, "Not enough memory.");
+        return NULL;
+    }
+    if (home_version_list_read(list, VL_MAX, count) != 0) {
+        snprintf(err, errn, "The console's version list can't be read: %s", home_last_error());
+    } else if (*count >= VL_MAX) {
+        snprintf(err, errn, "The console's version list is too long to change.");
+    } else {
+        char stamp[64];
+        plat_now(stamp, sizeof(stamp), true);
+        strcat(stamp, ".bin");
+        char p[SS_PATH_MAX + 64];
+        vl_path(p, sizeof(p), "original.bin");
+        if ((vfs_stat(VFS_SD, p, NULL, NULL) == 0 || vl_backup("original.bin", list, *count)) &&
+            vl_backup(stamp, list, *count))
+            return list;
+        snprintf(err, errn, "The version list couldn't be backed up. Nothing was changed.");
+    }
+    free(list);
+    return NULL;
+}
+
+bool home_hide_update(uint64_t app, uint32_t version, char *err, size_t errn) {
+    uint32_t count = 0;
+    VersionEntry *list = vl_read(&count, err, errn);
+    if (!list) return false;
+    VersionEntry *hit = NULL;
+    for (uint32_t i = 0; i < count && !hit; i++)
+        if (list[i].app == app || list[i].app == (app | 0x800)) hit = &list[i];
+    bool ok = true;
+    if (hit && (hit->version > version || hit->required > version)) {
+        char p[SS_PATH_MAX + 64], key[17], value[48];
+        vl_path(p, sizeof(p), "changes.ini");
+        char *rec = read_text(VFS_SD, p, 1 << 20);
+        snprintf(key, sizeof(key), "%016llx", (unsigned long long)hit->app);
+        snprintf(value, sizeof(value), "%u %u %u", hit->version, hit->required, version);
+        ini_text_set(&rec, key, value);
+        if (!rec || !write_text(VFS_SD, p, rec)) {
+            snprintf(err, errn, "%s couldn't be written. Nothing was changed.", p);
+            ok = false;
+        } else {
+            uint32_t was = hit->version, was_required = hit->required;
+            hit->version = version;
+            if (hit->required > version) hit->required = version;
+            ok = home_version_list_write(list, count) == 0;
+            if (!ok) snprintf(err, errn, "The console's version list can't be written: %s", home_last_error());
+            else app_log("HOME: version list: %016llx newest %u (was %u, required %u)", (unsigned long long)hit->app,
+                         version, was, was_required);
+        }
+        free(rec);
+    }
+    free(list);
+    return ok;
+}
+
+int home_show_updates(char *err, size_t errn) {
+    char p[SS_PATH_MAX + 64];
+    vl_path(p, sizeof(p), "changes.ini");
+    char *rec = read_text(VFS_SD, p, 1 << 20);
+    if (!rec) return 0;
+    uint32_t count = 0;
+    VersionEntry *list = vl_read(&count, err, errn);
+    if (!list) {
+        free(rec);
+        return -1;
+    }
+    int undone = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        char key[17], v[48];
+        unsigned was, was_required, set;
+        snprintf(key, sizeof(key), "%016llx", (unsigned long long)list[i].app);
+        if (!ini_get(rec, key, v, sizeof(v)) || sscanf(v, "%u %u %u", &was, &was_required, &set) != 3 ||
+            list[i].version != set)
+            continue;
+        list[i].version = was;
+        list[i].required = was_required;
+        undone++;
+    }
+    free(rec);
+    if (undone && home_version_list_write(list, count) != 0) {
+        snprintf(err, errn, "The console's version list can't be written: %s", home_last_error());
+        free(list);
+        return -1;
+    }
+    free(list);
+    vfs_delete(VFS_SD, p);
+    app_log("HOME: version list: %d change%s undone", undone, undone == 1 ? "" : "s");
+    return undone;
+}
+
+bool home_updates_hidden(void) {
+    char p[SS_PATH_MAX + 64];
+    vl_path(p, sizeof(p), "changes.ini");
+    return vfs_stat(VFS_SD, p, NULL, NULL) == 0;
 }

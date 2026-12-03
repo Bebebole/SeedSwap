@@ -31,6 +31,7 @@ void ss_paths_set(const char *root, const char *config);
 typedef bool (*ProgressFn)(float frac, const char *text);
 
 bool ini_get(const char *text, const char *key, char *out, size_t n);
+void ini_text_set(char **text, const char *key, const char *value);   // sets or adds key=value; NULL removes it
 int64_t ini_get_i64(const char *text, const char *key, int64_t def);
 
 char *read_text(VfsRoot r, const char *path, size_t max);           // malloc'd, NUL-terminated

@@ -78,6 +78,31 @@ bool ini_get(const char *text, const char *key, char *out, size_t n) {
     return false;
 }
 
+void ini_text_set(char **text, const char *key, const char *value) {
+    const char *t = *text ? *text : "";
+    size_t kl = strlen(key), cap = strlen(t) + (value ? strlen(value) : 0) + kl + 4;
+    char *out = malloc(cap), *o = out;
+    if (!out) return;
+    bool done = false;
+    for (const char *line = t; *line;) {
+        const char *nl = strchr(line, '\n');
+        size_t len = nl ? (size_t)(nl - line) : strlen(line);
+        if (!(len > kl && !strncmp(line, key, kl) && line[kl] == '=')) {
+            memcpy(o, line, len);
+            o += len;
+            *o++ = '\n';
+        } else if (value && !done) {
+            o += sprintf(o, "%s=%s\n", key, value);
+            done = true;
+        }
+        line += len + (nl ? 1 : 0);
+    }
+    if (value && !done) o += sprintf(o, "%s=%s\n", key, value);
+    *o = 0;
+    free(*text);
+    *text = out;
+}
+
 int64_t ini_get_i64(const char *text, const char *key, int64_t def) {
     char v[32];
     return ini_get(text, key, v, sizeof(v)) && v[0] ? strtoll(v, NULL, 10) : def;
