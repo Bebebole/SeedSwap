@@ -6,6 +6,7 @@
 #include "pkg.h"
 #include "vfs_raw.h"
 #include "sigcmd.h"
+#include "titleinfo.h"
 #include "util.h"
 
 #include <stdio.h>
@@ -14,6 +15,16 @@
 #include <time.h>
 #include <switch.h>
 #include <kaihen.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/time.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 
 static Framebuffer g_fb;
 static Canvas g_canvas;
@@ -41,7 +52,10 @@ bool plat_init(void) {
     return true;
 }
 
+static void net_down(void);
+
 void plat_exit(void) {
+    net_down();
     save_unmount();
     fsFsClose(&g_sd);
     if (g_acc_ok) accountExit();
@@ -570,11 +584,36 @@ static void apps_titles(AppEntry *out, int n) {
     free(buf);
 }
 
+// Control data is the NACP (0x4000) and the icon. A Switch 2 game's icon can be larger than the 0x20000 that
+// NsApplicationControlData has room for, and a buffer too small for it fails the whole request (no name either),
+// so the buffer has room for a much larger one.
+#define APPS_CONTROL_SIZE (sizeof(NacpStruct) + 0x100000)
+
+// One game's control data: GetApplicationControlData2 (newer systems), then the older command, from the
+// storage, the cache and the storage only.
+static Result apps_control(u64 id, void *buf, u64 *size) {
+    static const NsApplicationControlSource sources[] = {NsApplicationControlSource_Storage,
+                                                         NsApplicationControlSource_CacheOnly,
+                                                         NsApplicationControlSource_StorageOnly};
+    Result first = 0;
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        u32 unk = 0;
+        *size = 0;
+        Result rc = nsGetApplicationControlData2(sources[i], id, buf, APPS_CONTROL_SIZE, 0, 0, size, &unk);
+        if (R_SUCCEEDED(rc) && *size >= sizeof(NacpStruct)) return 0;
+        if (!first) first = R_FAILED(rc) ? rc : 1;
+        rc = nsGetApplicationControlData(sources[i], id, buf, APPS_CONTROL_SIZE, size);
+        if (R_SUCCEEDED(rc) && *size >= sizeof(NacpStruct)) return 0;
+    }
+    return first;
+}
+
 int apps_list(AppEntry *out, int max) {
     if (R_FAILED(nsInitialize())) return -1;
-    NsApplicationControlData *cd = malloc(sizeof(*cd));
+    NsApplicationControlData *cd = malloc(APPS_CONTROL_SIZE);
     NsApplicationRecord recs[32];
-    int n = 0;
+    int n = 0, named = 0;
+    Result last_rc = 0;
     for (s32 offset = 0; cd && n < max;) {
         s32 got = 0;
         if (R_FAILED(nsListApplicationRecord(recs, 32, offset, &got)) || got <= 0) break;
@@ -589,14 +628,21 @@ int apps_list(AppEntry *out, int max) {
             if (R_SUCCEEDED(nsGetApplicationDeliveryInfo(&di, 1, e->id, 0, &total)) && total >= 1)
                 e->platform = di.data.platform;
             u64 size = 0;
-            if (R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage, e->id, cd, sizeof(*cd), &size)))
+            Result rc = apps_control(e->id, cd, &size);
+            if (R_SUCCEEDED(rc))
                 pkg_nacp_names((const uint8_t *)&cd->nacp, size < sizeof(cd->nacp) ? (size_t)size : sizeof(cd->nacp),
                                e->name, sizeof(e->name), NULL, 0);
+            else
+                last_rc = rc;
+            named += e->name[0] != 0;
         }
         offset += got;
         if (got < 32) break;
     }
     free(cd);
+    app_log("apps: %d of %d names from control data", named, n);
+    if (named < n && last_rc)
+        app_log("apps: control data failed for %d game(s), last 0x%x", n - named, (unsigned)last_rc);
     apps_titles(out, n);
     nsExit();
     return n;
@@ -1070,4 +1116,406 @@ int home_launch_version(uint64_t app, uint32_t version) {
 int home_control_invalidate(uint64_t app) {
     Result rc = serviceDispatchIn(&g_home_am, 404, app);
     return R_FAILED(rc) ? home_fail("clear the cached name and icon", rc) : 0;
+}
+
+// ---- the console's version list (avm)
+
+_Static_assert(sizeof(VersionEntry) == sizeof(AvmVersionListEntry), "VersionEntry is avm's entry");
+
+int home_version_list_read(VersionEntry *out, uint32_t max, uint32_t *count) {
+    u32 n = 0;
+    Result rc = avmInitialize();
+    if (R_SUCCEEDED(rc)) {
+        rc = avmListVersionList((AvmVersionListEntry *)out, max, &n);
+        avmExit();
+    }
+    *count = n;
+    return R_FAILED(rc) ? home_fail("read the version list", rc) : 0;
+}
+
+int home_version_list_write(const VersionEntry *e, uint32_t count) {
+    Result rc = avmInitialize();
+    if (R_FAILED(rc)) return home_fail("open avm", rc);
+    AvmVersionListImporter imp;
+    rc = avmGetVersionListImporter(&imp);
+    if (R_SUCCEEDED(rc)) {
+        rc = avmVersionListImporterSetTimestamp(&imp, (u64)time(NULL));
+        if (R_SUCCEEDED(rc)) rc = avmVersionListImporterSetData(&imp, (const AvmVersionListEntry *)e, count);
+        if (R_SUCCEEDED(rc)) rc = avmVersionListImporterFlush(&imp);
+        avmVersionListImporterClose(&imp);
+    }
+    avmExit();
+    return R_FAILED(rc) ? home_fail("write the version list", rc) : 0;
+}
+
+// ---- HTTPS for the HOME name and icon downloads: sockets, the ssl service for TLS, one request per connection
+
+static bool g_net_up;
+
+static void net_down(void) {
+    if (!g_net_up) return;
+    sslExit();
+    socketExit();
+    g_net_up = false;
+}
+
+static bool net_up(char *err, size_t errn) {
+    if (g_net_up) return true;
+    Result rc = socketInitializeDefault();
+    if (R_FAILED(rc)) {
+        snprintf(err, errn, "The network could not be started (0x%x).", (unsigned)rc);
+        return false;
+    }
+    rc = sslInitialize(3);
+    if (R_FAILED(rc)) {
+        socketExit();
+        snprintf(err, errn, "TLS could not be started (0x%x).", (unsigned)rc);
+        return false;
+    }
+    g_net_up = true;
+    return true;
+}
+
+typedef struct {
+    uint8_t *p;
+    size_t n, cap;
+} NetBuf;
+
+static bool netbuf_put(NetBuf *b, const void *d, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 256 * 1024;
+        while (nc < b->n + n + 1) nc *= 2;
+        uint8_t *np = realloc(b->p, nc);
+        if (!np) return false;
+        b->p = np;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->n, d, n);
+    b->n += n;
+    b->p[b->n] = 0;
+    return true;
+}
+
+static bool split_url(const char *url, char *host, size_t hn, char *path, size_t pn) {
+    if (strncmp(url, "https://", 8)) return false;
+    const char *h = url + 8, *slash = strchr(h, '/');
+    size_t len = slash ? (size_t)(slash - h) : strlen(h);
+    if (!len || len >= hn) return false;
+    memcpy(host, h, len);
+    host[len] = 0;
+    snprintf(path, pn, "%s", slash ? slash : "/");
+    return true;
+}
+
+// The IPv4 address of host from a public DNS server (Cloudflare's, then Google's), asked directly over UDP: for
+// the store page and its image only (titleinfo_host_policy), which the console's DNS (90DNS) does not resolve.
+static bool dns_public(const char *host, struct in_addr *out, char *err, size_t errn) {
+    uint8_t q[300], a[1500];
+    size_t qn = 12;
+    memset(q, 0, 12);
+    q[0] = 0x5e;
+    q[1] = 0x17;              // ID
+    q[2] = 0x01;              // recursion desired
+    q[5] = 1;                 // one question
+    for (const char *label = host; *label;) {
+        const char *dot = strchr(label, '.');
+        size_t len = dot ? (size_t)(dot - label) : strlen(label);
+        if (!len || len > 63 || qn + len + 6 > sizeof(q)) return false;
+        q[qn++] = (uint8_t)len;
+        memcpy(q + qn, label, len);
+        qn += len;
+        label = dot ? dot + 1 : label + len;
+    }
+    q[qn++] = 0;
+    q[qn++] = 0;
+    q[qn++] = 1;              // type A
+    q[qn++] = 0;
+    q[qn++] = 1;              // class IN
+    static const char *const servers[] = {"1.1.1.1", "8.8.8.8"};
+    for (size_t s = 0; s < sizeof(servers) / sizeof(servers[0]); s++) {
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0) continue;
+        struct timeval tv = {3, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(53);
+        inet_pton(AF_INET, servers[s], &sa.sin_addr);
+        ssize_t got = -1;
+        if (sendto(fd, q, qn, 0, (struct sockaddr *)&sa, sizeof(sa)) == (ssize_t)qn)
+            got = recv(fd, a, sizeof(a), 0);
+        close(fd);
+        if (got < 12 || a[0] != q[0] || a[1] != q[1] || (a[3] & 0x0f)) continue;
+        size_t at = qn, an = (size_t)(a[6] << 8 | a[7]);
+        if ((size_t)got < qn) continue;
+        for (size_t i = 0; i < an && at < (size_t)got; i++) {
+            // the record's name: labels or a pointer
+            while (at < (size_t)got && a[at] && (a[at] & 0xc0) != 0xc0) at += (size_t)a[at] + 1;
+            at += at < (size_t)got && a[at] ? 2 : 1;
+            if (at + 10 > (size_t)got) break;
+            unsigned type = (unsigned)(a[at] << 8 | a[at + 1]), cls = (unsigned)(a[at + 2] << 8 | a[at + 3]);
+            size_t len = (size_t)(a[at + 8] << 8 | a[at + 9]);
+            at += 10;
+            if (at + len > (size_t)got) break;
+            if (type == 1 && cls == 1 && len == 4) {
+                memcpy(&out->s_addr, a + at, 4);
+                return true;
+            }
+            at += len;   // a CNAME or other record: the A record follows
+        }
+    }
+    snprintf(err, errn, "%s could not be looked up (public DNS). Is the console online?", host);
+    return false;
+}
+
+static bool https_report(const NetBuf *b, size_t max, HttpsProgressFn progress, void *user) {
+    if (!progress) return true;
+    size_t total = 0;
+    const char *hend = strstr((const char *)b->p, "\r\n\r\n");
+    if (hend) {
+        size_t hlen = (size_t)(hend - (const char *)b->p) + 4;
+        const char *cl = strstr((const char *)b->p, "\r\nContent-Length:");
+        if (cl && cl < hend) {
+            unsigned long long len = strtoull(cl + 17, NULL, 10);
+            if (len && len <= max) total = hlen + (size_t)len;
+        }
+    }
+    return progress(b->n, total, user);
+}
+
+// A connect that gives up after 10 seconds.
+static bool connect_timed(int fd, const struct sockaddr_in *sa) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return false;
+    int r = connect(fd, (const struct sockaddr *)sa, sizeof(*sa));
+    if (r < 0 && errno == EINPROGRESS) {
+        struct pollfd p = {fd, POLLOUT, 0};
+        int e = 0;
+        socklen_t el = sizeof(e);
+        r = poll(&p, 1, 10000) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) == 0 && !e ? 0 : -1;
+    }
+    return fcntl(fd, F_SETFL, fl) == 0 && r == 0;
+}
+
+// cut: the connection failed before the server closed it
+static bool https_once(const char *host, const char *path, bool public_dns, NetBuf *raw, bool *cut, size_t max,
+                       HttpsProgressFn progress, void *user, char *err, size_t errn) {
+    *cut = false;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(443);
+    if (public_dns) {
+        if (!dns_public(host, &sa.sin_addr, err, errn)) return false;
+    } else {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host, "443", &hints, &res) || !res) {
+            snprintf(err, errn, "%s could not be found. Is the console online?", host);
+            return false;
+        }
+        sa.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+        freeaddrinfo(res);
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct timeval tv = {15, 0};
+    if (fd >= 0) {
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+    if (fd < 0 || !connect_timed(fd, &sa)) {
+        if (fd >= 0) close(fd);
+        snprintf(err, errn, "%s could not be reached.", host);
+        return false;
+    }
+    SslContext ctx;
+    SslConnection c;
+    bool ok = false, have_ctx = false, have_conn = false;
+    int sslfd = -1;
+    Result rc = sslCreateContext(&ctx, SslVersion_Auto);
+    if (R_SUCCEEDED(rc)) {
+        have_ctx = true;
+        rc = sslContextCreateConnection(&ctx, &c);
+    }
+    if (R_SUCCEEDED(rc)) {
+        have_conn = true;
+        sslfd = socketSslConnectionSetSocketDescriptor(&c, fd);
+        if (sslfd < 0 && errno != ENOENT) rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
+        else fd = -1;   // the ssl service has the socket now
+    }
+    if (R_SUCCEEDED(rc)) rc = sslConnectionSetHostName(&c, host, (u32)strlen(host));
+    if (R_SUCCEEDED(rc)) rc = sslConnectionDoHandshake(&c, NULL, NULL, NULL, 0);
+    if (R_FAILED(rc)) {
+        snprintf(err, errn, "A secure connection to %s failed (0x%x).", host, (unsigned)rc);
+    } else {
+        char req[2048];
+        int rl = snprintf(req, sizeof(req),
+                          "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: " TITLEINFO_USER_AGENT "\r\nAccept: "
+                          TITLEINFO_ACCEPT "\r\nAccept-Language: " TITLEINFO_ACCEPT_LANGUAGE
+                          "\r\nConnection: close\r\n\r\n", path, host);
+        if (rl < 0 || rl >= (int)sizeof(req)) rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        u32 done = 0;
+        for (int at = 0; R_SUCCEEDED(rc) && at < rl; at += (int)done) {
+            rc = sslConnectionWrite(&c, req + at, (u32)(rl - at), &done);
+            if (R_SUCCEEDED(rc) && !done) rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
+        }
+        static uint8_t chunk[64 * 1024];
+        while (R_SUCCEEDED(rc)) {
+            u32 got = 0;
+            rc = sslConnectionRead(&c, chunk, sizeof(chunk), &got);
+            if (R_FAILED(rc)) {
+                *cut = true;
+                break;
+            }
+            if (!got) break;   // the server closed the connection: the end
+            if (raw->n + got > max + 65536) {
+                snprintf(err, errn, "The answer from %s is too large.", host);
+                raw->n = 0;
+                break;
+            }
+            if (!netbuf_put(raw, chunk, got)) {
+                snprintf(err, errn, "Not enough memory for the answer from %s.", host);
+                raw->n = 0;
+                break;
+            }
+            if (!https_report(raw, max, progress, user)) {
+                snprintf(err, errn, "Stopped.");
+                raw->n = 0;
+                break;
+            }
+        }
+        ok = raw->n > 0;
+        if (!ok && !err[0]) snprintf(err, errn, "%s sent nothing back.", host);
+    }
+    if (have_conn) {
+        if (sslfd >= 0) close(sslfd);
+        sslConnectionClose(&c);
+    }
+    if (have_ctx) sslContextClose(&ctx);
+    if (fd >= 0) close(fd);
+    return ok;
+}
+
+static const char *header_value(const char *headers, const char *name, char *out, size_t outn) {
+    size_t nl = strlen(name);
+    for (const char *line = headers; line && *line;) {
+        const char *end = strstr(line, "\r\n");
+        if (end == line) break;
+        if (!strncasecmp(line, name, nl) && line[nl] == ':') {
+            const char *v = line + nl + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t len = end ? (size_t)(end - v) : strlen(v);
+            if (len >= outn) len = outn - 1;
+            memcpy(out, v, len);
+            out[len] = 0;
+            return out;
+        }
+        line = end ? end + 2 : NULL;
+    }
+    return NULL;
+}
+
+bool plat_https_get(const char *url, uint8_t **out, size_t *n, size_t max, HttpsProgressFn progress, void *user,
+                    char *err, size_t errn) {
+    *out = NULL;
+    *n = 0;
+    if (errn) err[0] = 0;
+    if (!net_up(err, errn)) return false;
+    char cur[1100], host[256], path[1100];
+    snprintf(cur, sizeof(cur), "%s", url);
+    for (int hop = 0; hop < 8; hop++) {
+        if (!split_url(cur, host, sizeof(host), path, sizeof(path))) {
+            snprintf(err, errn, "Not an https:// address: %.80s", cur);
+            return false;
+        }
+        int policy = titleinfo_host_policy(host, path);
+        if (policy == TITLEINFO_HOST_REFUSED) {
+            snprintf(err, errn, "Refused: %s%.60s is not the store page or its image.", host, path);
+            return false;
+        }
+        NetBuf raw = {0};
+        bool cut = false;
+        if (!https_once(host, path, policy == TITLEINFO_HOST_STORE, &raw, &cut, max, progress, user, err, errn)) {
+            free(raw.p);
+            return false;
+        }
+        char *hend = strstr((char *)raw.p, "\r\n\r\n");
+        int status = 0;
+        if (!hend || sscanf((char *)raw.p, "HTTP/%*d.%*d %d", &status) != 1) {
+            free(raw.p);
+            snprintf(err, errn, "%s gave an answer that is not HTTP.", host);
+            return false;
+        }
+        hend[2] = 0;   // the headers end with their last line's CRLF
+        const char *headers = strstr((char *)raw.p, "\r\n") + 2;
+        uint8_t *body = (uint8_t *)hend + 4;
+        size_t blen = raw.n - (size_t)(body - raw.p);
+        char val[1100];
+        if (status >= 300 && status < 400 && header_value(headers, "Location", val, sizeof(val))) {
+            if (val[0] == '/' && val[1] == '/') snprintf(cur, sizeof(cur), "https:%s", val);
+            else if (val[0] == '/') snprintf(cur, sizeof(cur), "https://%s%s", host, val);
+            else snprintf(cur, sizeof(cur), "%s", val);
+            free(raw.p);
+            continue;
+        }
+        if (status != 200) {
+            free(raw.p);
+            snprintf(err, errn, "%s answered %d.", host, status);
+            return false;
+        }
+        NetBuf res = {0};
+        bool ok = true;
+        if (header_value(headers, "Transfer-Encoding", val, sizeof(val)) && strstr(val, "chunked")) {
+            // chunks: a hex size line, the data, CRLF; a 0 size ends them
+            size_t at = 0;
+            while (ok) {
+                char *line_end = (char *)memchr(body + at, '\n', blen - at);
+                if (!line_end) {
+                    ok = false;
+                    break;
+                }
+                unsigned long size = strtoul((char *)body + at, NULL, 16);
+                at = (size_t)((uint8_t *)line_end - body) + 1;
+                if (!size) break;
+                if (size > blen - at || res.n + size > max) {
+                    ok = false;
+                    break;
+                }
+                ok = netbuf_put(&res, body + at, size);
+                at += size + 2;
+                if (at > blen) ok = false;
+            }
+        } else {
+            bool sized = header_value(headers, "Content-Length", val, sizeof(val));
+            unsigned long long len = sized ? strtoull(val, NULL, 10) : blen;
+            if (len > blen || len > max || (cut && !sized)) ok = false;
+            else ok = netbuf_put(&res, body, (size_t)len);
+        }
+        free(raw.p);
+        if (!ok || !res.n) {
+            free(res.p);
+            snprintf(err, errn, "The answer from %s is cut short or too large.", host);
+            return false;
+        }
+        *out = res.p;
+        *n = res.n;
+        return true;
+    }
+    snprintf(err, errn, "Too many redirects from %s.", url);
+    return false;
+}
+
+bool plat_keyboard(const char *guide, const char *initial, char *out, size_t outn) {
+    SwkbdConfig kbd;
+    if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
+    swkbdConfigMakePresetDefault(&kbd);
+    if (guide) swkbdConfigSetGuideText(&kbd, guide);
+    if (initial) swkbdConfigSetInitialText(&kbd, initial);
+    swkbdConfigSetStringLenMax(&kbd, outn > 128 ? 127 : (u32)outn - 1);
+    Result rc = swkbdShow(&kbd, out, outn);
+    swkbdClose(&kbd);
+    return R_SUCCEEDED(rc) && out[0];
 }

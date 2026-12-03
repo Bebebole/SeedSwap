@@ -622,7 +622,7 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
         memcpy(host, x.game_npdm, host_n);
     }
     if (!stage_npdm(host, host_n, x.game_npdm, x.game_npdm_size, &npdm, err, errn)) goto done;
-    if (!stage_image(&x, npdm, host_n, &image, &unpadded, err, errn)) goto done;
+    if (!stage_image(&x, npdm, host_n, 0, &image, &unpadded, err, errn)) goto done;
     PolicyLine pol[12];
     const Host *ph = old && old->host >= 0 ? lib_game_host(L, old) : lib_host(L);
     int npol = stage_policy(x.game_npdm, x.game_npdm_size, host, host_n,

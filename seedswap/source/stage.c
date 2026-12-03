@@ -160,7 +160,9 @@ bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size
 
 static int cmp_file(const void *a, const void *b) { return strcmp(((const StagePfsFile *)a)->name, ((const StagePfsFile *)b)->name); }
 
-size_t stage_pfs0_header(StagePfsFile *f, int n, uint8_t *out) {
+static size_t pad_of(const StagePfsFile *f, size_t npdm_pad) { return strcmp(f->name, "main.npdm") ? 0 : npdm_pad; }
+
+static size_t pfs0_header(StagePfsFile *f, int n, uint8_t *out, size_t npdm_pad) {
     qsort(f, (size_t)n, sizeof(f[0]), cmp_file);
     size_t names = 0;
     for (int i = 0; i < n; i++) names += strlen(f[i].name) + 1;
@@ -179,10 +181,12 @@ size_t stage_pfs0_header(StagePfsFile *f, int n, uint8_t *out) {
         wr32(r + 16, (uint32_t)name_at);
         memcpy(out + 16 + 0x18 * n + name_at, f[i].name, strlen(f[i].name) + 1);
         name_at += strlen(f[i].name) + 1;
-        at += f[i].size;
+        at += f[i].size + pad_of(&f[i], npdm_pad);
     }
     return header;
 }
+
+size_t stage_pfs0_header(StagePfsFile *f, int n, uint8_t *out) { return pfs0_header(f, n, out, 0); }
 
 size_t stage_image_size(size_t unpadded) {
     if (unpadded <= STAGE_EXEFS_PAD) return STAGE_EXEFS_PAD;
@@ -190,14 +194,14 @@ size_t stage_image_size(size_t unpadded) {
     return (unpadded + mib - 1) / mib * mib + STAGE_EXEFS_ROOM;
 }
 
-bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, uint8_t **image, size_t *unpadded,
-                 char *err, size_t errn) {
+bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, size_t npdm_pad, uint8_t **image,
+                 size_t *unpadded, char *err, size_t errn) {
     StagePfsFile f[STAGE_MAX_FILES + 1];
     int n = 0;
     for (int i = 0; i < x->count; i++) f[n++] = (StagePfsFile){x->files[i].name, x->files[i].data, x->files[i].size};
     f[n++] = (StagePfsFile){"main.npdm", npdm, npdm_size};
-    size_t header = stage_pfs0_header(f, n, NULL), total = header;
-    for (int i = 0; i < n; i++) total += f[i].size;
+    size_t header = pfs0_header(f, n, NULL, npdm_pad), total = header;
+    for (int i = 0; i < n; i++) total += f[i].size + pad_of(&f[i], npdm_pad);
     if (total > STAGE_EXEFS_MAX) {
         snprintf(err, errn, "The game's code is %zu bytes, more than the %u MiB a SeedSwap game image can hold.", total,
                  (unsigned)(STAGE_EXEFS_MAX >> 20));
@@ -205,11 +209,11 @@ bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, uin
     }
     uint8_t *img = calloc(1, stage_image_size(total));
     if (!img) return fail(err, errn, "Not enough memory.");
-    stage_pfs0_header(f, n, img);
+    pfs0_header(f, n, img, npdm_pad);
     size_t at = header;
     for (int i = 0; i < n; i++) {
         memcpy(img + at, f[i].data, f[i].size);
-        at += f[i].size;
+        at += f[i].size + pad_of(&f[i], npdm_pad);
     }
     *image = img;
     *unpadded = total;

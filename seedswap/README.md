@@ -23,7 +23,7 @@ SeedSwap is GPL-2.0-only (`../LICENSE`), apart from the third-party files listed
   this repository.
 - `source/compat/`: the patch engine for Nintendo's per-game patches. It runs code from the
   console's own system files; none of those files are copied here.
-- `source/vendor/stb_image.h`: third-party code, MIT or public domain.
+- `source/vendor/stb_image.h`, `source/vendor/stb_image_write.h`: third-party code, MIT or public domain.
 - `source/vendor/zstd-zbic/`: Zstandard with Atmosphère's changes, GPL-2.0 (`NOTICE`). It decodes
   Switch 2 code files.
 - `plugin/`: the kaiHEN plugin's source, GPL-2.0.

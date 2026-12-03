@@ -57,6 +57,10 @@ void nup_name(const Nup *n, char *out, size_t outn);
 // The name in one title's record: field 5, else a localized name (field 9: American, British, any English, the
 // first), else the names in its control data (field 2, pkg_nacp_names).
 void nup_record_name(const uint8_t *rec, uint64_t size, char *out, size_t outn);
+// The newest tree's display version: its record's field 4, else its version number.
+void nup_display_version(const Nup *n, char *out, size_t outn);
+// The publisher in the base or newest record's control data (field 2, pkg_nacp_names), "" when there is none.
+void nup_publisher(const Nup *n, char *out, size_t outn);
 // The code files of a tree, each checked against its SHA-256; main.npdm must name program_id.
 bool nup_exefs(Nup *n, const NupTitle *t, uint64_t program_id, StageExefs *out, char *err, size_t errn);
 // The RomFS image of a tree's romfs folder: its size (for the free-space check), and the image written to path on

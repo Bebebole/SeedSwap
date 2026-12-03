@@ -48,3 +48,9 @@ bool home_old_codeinfo_needed(void);
 bool home_is_ours(uint64_t app);
 // Removes one of SeedSwap's installs: record, content lists, NCAs, code verification files.
 bool home_remove(uint64_t app, char *err, size_t errn);
+// The console's version list says `version` is the newest for app, so HOME offers no update. The list is backed
+// up (SS_CONFIG/version-list/) and what changed is kept, so home_show_updates can undo it.
+bool home_hide_update(uint64_t app, uint32_t version, char *err, size_t errn);
+// Undoes SeedSwap's changes to the list (entries changed since stay): how many, -1 with err on failure.
+int home_show_updates(char *err, size_t errn);
+bool home_updates_hidden(void);

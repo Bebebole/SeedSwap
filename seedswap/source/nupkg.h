@@ -14,4 +14,7 @@
 
 // Builds SD:/seedswap/home-build/<title id>.nsp from the .nup; out_path gets that path. The caller deletes the
 // file when it is done with it. False with a sentence in err (nothing is left on the card).
-bool nupkg_build(const char *nup_path, char *out_path, size_t outn, ProgressFn cb, char *err, size_t errn);
+// name, publisher and icon (a JPEG) for the HOME entry: NULL/"" for the dump's name, publisher and SeedSwap's own
+// icon.
+bool nupkg_build(const char *nup_path, const char *name, const char *publisher, const uint8_t *icon, size_t icon_size,
+                 char *out_path, size_t outn, ProgressFn cb, char *err, size_t errn);

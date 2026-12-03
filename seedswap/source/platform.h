@@ -114,6 +114,14 @@ bool user_name(const Uid *uid, char *out, size_t n);  // profile nickname, false
 typedef struct { uint64_t id; char name[64]; int platform; } AppEntry;
 int apps_list(AppEntry *out, int max);
 
+// An HTTPS GET following redirects, at most max bytes; *out is malloc'd. False with a sentence in err. progress
+// (optional) gets the bytes read and the total once known (else 0); false from it stops the download.
+typedef bool (*HttpsProgressFn)(size_t bytes, size_t total, void *user);
+bool plat_https_get(const char *url, uint8_t **out, size_t *n, size_t max, HttpsProgressFn progress, void *user,
+                    char *err, size_t errn);
+// The software keyboard: the typed text in out. False when cancelled or when there is no keyboard.
+bool plat_keyboard(const char *guide, const char *initial, char *out, size_t outn);
+
 // kaiHEN's own LayeredFS (klfs.h), asked of HEN: 3 = on this boot, with romfs.bin in parts, romfs.replace and
 // exefs/main.npdm (20261201 and newer, or the HEN of ouncebrew/kaihen#34), 2 = on, Switch 1 games too
 // (20261128.1), 1 = on, 04 IDs only (20261128), 0 = off or failed, -1 = this kaiHEN has none (before
@@ -180,4 +188,8 @@ int home_record_push(uint64_t app, const uint8_t (*keys)[16], int n);
 int home_record_delete(uint64_t app);
 int home_launch_version(uint64_t app, uint32_t version);   // avm: the version the game may start at
 int home_control_invalidate(uint64_t app);                  // ns drops its cached name and icon
+// The console's version list (avm): the newest version of each game, which HOME offers as an update.
+typedef struct { uint64_t app; uint32_t version, required; } VersionEntry;
+int home_version_list_read(VersionEntry *out, uint32_t max, uint32_t *count);
+int home_version_list_write(const VersionEntry *e, uint32_t count);
 const char *home_last_error(void);

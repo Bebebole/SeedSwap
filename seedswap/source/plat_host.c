@@ -13,11 +13,15 @@
 //   SEEDSWAP_TIME   fixed clock text "2026-11-20 19:00" (default) for reproducible frames
 //   SEEDSWAP_HOME   directory that stands in for ncm's SD storage and ns's records (home_* calls):
 //                   placeholders/, contents/<id>.nca, meta/<key>.bin, records/<app>.txt (one key per line),
-//                   launch/<app>.txt; a record also counts for an ID in SEEDSWAP_APPS.
+//                   launch/<app>.txt, avm/version-list.bin (the version list's 16-byte entries); a record also
+//                   counts for an ID in SEEDSWAP_APPS.
 //                   SEEDSWAP_HOME_FAIL=<call name> makes that call fail (home_placeholder_write, ...)
+//   SEEDSWAP_NET    set: plat_https_get downloads with curl; else it fails
+//   SEEDSWAP_KEYBOARD the text plat_keyboard "types"; unset: cancelled
 #define _GNU_SOURCE
 #include "platform.h"
 #include "sigcmd.h"
+#include "titleinfo.h"
 #include "util.h"
 #include "vfs_raw.h"
 
@@ -840,3 +844,104 @@ int home_launch_version(uint64_t app, uint32_t version) {
     return home_write_file("launch", id, ".txt", text, strlen(text));
 }
 int home_control_invalidate(uint64_t app) { (void)app; return home_failed("home_control_invalidate") ? -1 : 0; }
+int home_version_list_read(VersionEntry *out, uint32_t max, uint32_t *count) {
+    *count = 0;
+    char path[600];
+    if (home_failed("home_version_list_read") || home_path(path, sizeof(path), "avm", "version-list", ".bin")) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    *count = (uint32_t)fread(out, sizeof(*out), max, f);
+    fclose(f);
+    return 0;
+}
+int home_version_list_write(const VersionEntry *e, uint32_t count) {
+    char path[600];
+    if (home_failed("home_version_list_write") || home_path(path, sizeof(path), "avm", "version-list", ".bin"))
+        return -1;
+    FILE *f = fopen(path, "wb");
+    bool ok = f && fwrite(e, sizeof(*e), count, f) == count;
+    if (f) fclose(f);
+    return ok ? 0 : -1;
+}
+
+// ---- HTTPS and the keyboard on the PC
+
+bool plat_https_get(const char *url, uint8_t **out, size_t *n, size_t max, HttpsProgressFn progress, void *user,
+                    char *err, size_t errn) {
+    *out = NULL;
+    *n = 0;
+    if (!getenv("SEEDSWAP_NET")) {
+        snprintf(err, errn, "No network in the PC preview (SEEDSWAP_NET).");
+        return false;
+    }
+    if (progress && !progress(0, 0, user)) {
+        snprintf(err, errn, "Stopped.");
+        return false;
+    }
+    // the console's rule on every request and redirect: curl follows none itself
+    char cur[1100];
+    snprintf(cur, sizeof(cur), "%s", url);
+    for (int hop = 0; hop < 8; hop++) {
+        for (const char *c = cur; *c; c++)
+            if (*c == '\'' || *c == '\\') {
+                snprintf(err, errn, "Odd address.");
+                return false;
+            }
+        char host[256] = "", path[1100] = "/";
+        if (sscanf(cur, "https://%255[^/]%1099s", host, path) < 1 ||
+            titleinfo_host_policy(host, path) == TITLEINFO_HOST_REFUSED) {
+            snprintf(err, errn, "Refused: %.200s", cur);
+            return false;
+        }
+        char tmp[] = "/tmp/seedswap-get-XXXXXX";
+        int fd = mkstemp(tmp);
+        if (fd < 0) {
+            snprintf(err, errn, "No temporary file.");
+            return false;
+        }
+        close(fd);
+        char cmd[1800], status[1200] = "";
+        snprintf(cmd, sizeof(cmd), "curl -s -m 30 --max-redirs 0 -A '" TITLEINFO_USER_AGENT "' -H 'Accept: "
+                 TITLEINFO_ACCEPT "' -H 'Accept-Language: " TITLEINFO_ACCEPT_LANGUAGE
+                 "' -o '%s' -w '%%{http_code} %%{redirect_url}' '%s'", tmp, cur);
+        FILE *f = popen(cmd, "r");
+        if (!f || !fgets(status, sizeof(status), f)) status[0] = 0;
+        if (f) pclose(f);
+        int code = atoi(status);
+        const char *loc = strchr(status, ' ');
+        if (code >= 300 && code < 400 && loc && loc[1]) {
+            unlink(tmp);
+            snprintf(cur, sizeof(cur), "%s", loc + 1);
+            continue;
+        }
+        void *b = NULL;
+        size_t len = 0;
+        bool ok = code == 200;
+        if (ok) {
+            FILE *in = fopen(tmp, "rb");
+            ok = in && fseek(in, 0, SEEK_END) == 0 && (len = (size_t)ftell(in)) > 0 && len <= max &&
+                 fseek(in, 0, SEEK_SET) == 0 && (b = malloc(len)) && fread(b, 1, len, in) == len;
+            if (in) fclose(in);
+        }
+        unlink(tmp);
+        if (!ok) {
+            free(b);
+            snprintf(err, errn, "The download failed (%d).", code);
+            return false;
+        }
+        *out = b;
+        *n = len;
+        return true;
+    }
+    snprintf(err, errn, "Too many redirects.");
+    return false;
+}
+
+bool plat_keyboard(const char *guide, const char *initial, char *out, size_t outn) {
+    (void)guide;
+    (void)initial;
+    const char *t = getenv("SEEDSWAP_KEYBOARD");
+    if (!t || !*t) return false;
+    snprintf(out, outn, "%s", t);
+    return true;
+}
