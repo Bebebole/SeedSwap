@@ -412,6 +412,74 @@ const Host *lib_game_host(const Library *L, const Game *g) {
     return g->host >= 0 && g->host < L->hs.count ? &L->hs.list[g->host] : NULL;
 }
 
+// The program in a folder's exefs.nsp (its main.npdm's ACI0), 0 when it can't be read.
+static uint64_t folder_program(const char *dir) {
+    char exefs[128];
+    uint8_t *npdm = NULL;
+    size_t n = 0;
+    snprintf(exefs, sizeof(exefs), "%s/exefs.nsp", dir);
+    uint64_t id = exefs_read_npdm(exefs, &npdm, &n) ? npdm_program(npdm, n) : 0;
+    free(npdm);
+    return id;
+}
+
+// game.ini's romfs_size and exefs_size follow the game's files: mods built in make them bigger, and SeedSwap
+// knows the game in a host's folder by them.
+static void record_sizes(Game *g, int64_t romfs, int64_t exefs) {
+    if (romfs < 0 || exefs < 0 || (g->romfs_size == romfs && g->exefs_size == exefs)) return;
+    char p[200], v[32];
+    snprintf(p, sizeof(p), "%s/%s/game.ini", GAMES_DIR, g->id);
+    char *ini = read_text(VFS_SD, p, 16384);
+    if (!ini) {   // its game.ini was lost: a new one with what is known
+        char head[100];
+        snprintf(head, sizeof(head), "id=%s\n", g->id);
+        if (g->title_id) snprintf(head + strlen(head), sizeof(head) - strlen(head), "title_id=%016llx\n",
+                                  (unsigned long long)g->title_id);
+        ini = strdup(head);
+        app_log("%s: game.ini was missing, a new one written", g->id);
+    }
+    if (ini) {
+        snprintf(v, sizeof(v), "%lld", (long long)romfs);
+        ini_text_set(&ini, "romfs_size", v);
+        snprintf(v, sizeof(v), "%lld", (long long)exefs);
+        ini_text_set(&ini, "exefs_size", v);
+        if (!ini || !write_text(VFS_SD, p, ini)) app_log("ERROR %s: game.ini could not be written", g->id);
+        free(ini);
+    }
+    g->romfs_size = romfs;
+    g->exefs_size = exefs;
+}
+
+static void record_folder_sizes(Game *g, const char *dir) {
+    char p[160];
+    int64_t rs = -1, es = -1;
+    snprintf(p, sizeof(p), "%s/romfs.bin", dir);
+    vfs_stat(VFS_SD, p, NULL, &rs);
+    snprintf(p, sizeof(p), "%s/exefs.nsp", dir);
+    vfs_stat(VFS_SD, p, NULL, &es);
+    record_sizes(g, rs, es);
+}
+
+// Another host's state.ini line names the game: its files are there, not in host hi's folder.
+static bool named_elsewhere(const Library *L, int hi, const char *id) {
+    for (int k = 0; k < L->hs.count; k++)
+        if (k != hi && !strcmp(L->hs.list[k].active_id, id)) return true;
+    return false;
+}
+
+// What lib_load says about a host's folder goes in the log once, not at every reload.
+static void host_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void host_note(const char *fmt, ...) {
+    static char last[400];
+    char line[400];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (strcmp(line, last)) app_log("%s", line);
+    snprintf(last, sizeof(last), "%s", line);
+}
+
 void lib_load(Library *L) {
     lib_free(L);
     mkdirs(VFS_SD, GAMES_DIR);
@@ -467,7 +535,10 @@ void lib_load(Library *L) {
                 g->save_need = ini_get_i64(ini, "save_size", 0);
                 g->journal_need = ini_get_i64(ini, "save_journal", 0);
                 free(ini);
-            } else g->version_code = -1;
+            } else {   // no game.ini: what its files are is unknown
+                g->version_code = -1;
+                g->romfs_size = g->exefs_size = -1;
+            }
             if (!g->title_id && strlen(g->id) == 16) g->title_id = strtoull(g->id, NULL, 16);  // ids are program ids
             if (!lib_name_ok(g->name)) {   // a dump without one, or names packed as SeedSwap did not read them yet
                 const char *console = g->title_id ? lib_console_name(g->title_id) : "";
@@ -507,42 +578,62 @@ void lib_load(Library *L) {
         for (int i = 0; i < L->count; i++)
             if (!strcmp(L->games[i].id, h->active_id) && !L->games[i].parked && L->games[i].host < 0 && !L->games[i].unknown)
                 act = &L->games[i];
-        // state.ini doesn't name it (its line was lost): the one library game without files whose recorded sizes
-        // are exactly those of the folder's two files
-        if (!act) {
+        // the game state.ini names, when the folder's files are its: their sizes, or (mods built in change
+        // them) the program in exefs.nsp
+        uint64_t program = 0;
+        if (act && act->romfs_size >= 0 && act->romfs_size != h->overlay_romfs) {
+            program = folder_program(h->dir);
+            // games converted before 1.2.0 carry the host's NPDM
+            if (program && (program == act->title_id || program == h->id)) {
+                host_note("host %s: %s's romfs.bin is %lld bytes, game.ini said %lld; exefs.nsp is program %016llx, "
+                          "so it is that game", h->hex, act->id, (long long)h->overlay_romfs, (long long)act->romfs_size,
+                          (unsigned long long)program);
+            } else {
+                host_note("host %s: state.ini names %s, but romfs.bin in %s is %lld bytes (game.ini says %lld) and "
+                          "exefs.nsp is program %016llx", h->hex, act->id, h->dir, (long long)h->overlay_romfs,
+                          (long long)act->romfs_size, (unsigned long long)program);
+                act = NULL;
+            }
+        }
+        // state.ini doesn't name it (its line was lost): the one library game without files that has the sizes of
+        // the folder's two files, else the one whose program is in exefs.nsp
+        for (int pass = 0; pass < 2 && !act; pass++) {
+            if (pass == 1 && !program) program = folder_program(h->dir);
             Game *only = NULL;
             int matches = 0;
             for (int i = 0; i < L->count; i++) {
                 Game *g = &L->games[i];
-                if (g->builtin || g->unknown || g->parked || g->host >= 0 || g->romfs_size <= 0 ||
-                    g->romfs_size != h->overlay_romfs || (g->exefs_size >= 0 && g->exefs_size != h->overlay_exefs))
-                    continue;
+                if (g->builtin || g->unknown || g->parked || g->host >= 0 || named_elsewhere(L, hi, g->id)) continue;
+                bool same = pass == 0 ? g->romfs_size > 0 && g->romfs_size == h->overlay_romfs &&
+                                            (g->exefs_size < 0 || g->exefs_size == h->overlay_exefs)
+                                      : program && g->title_id == program;
+                if (!same) continue;
                 only = g;
                 matches++;
             }
-            if (matches == 1) {
-                app_log("host %s: state.ini %s; %s (%s) has the sizes of the files in %s, so it is that game", h->hex,
-                        h->active_id[0] ? "names a game that isn't there" : "doesn't say which game is in it", only->id,
-                        only->name, h->dir);
-                snprintf(h->active_id, sizeof(h->active_id), "%s", only->id);
-                act = only;
-                found = true;
-            }
+            if (matches != 1) continue;
+            app_log("host %s: state.ini %s; %s (%s) has the %s of the files in %s, so it is that game", h->hex,
+                    h->active_id[0] ? "names a game that isn't there" : "doesn't say which game is in it", only->id,
+                    only->name, pass == 0 ? "sizes" : "program", h->dir);
+            snprintf(h->active_id, sizeof(h->active_id), "%s", only->id);
+            act = only;
+            found = true;
         }
-        if (act && (act->romfs_size < 0 || act->romfs_size == h->overlay_romfs)) {
+        if (act) {
             act->host = hi;
-            act->romfs_size = h->overlay_romfs;
-            act->exefs_size = h->overlay_exefs;
+            record_sizes(act, h->overlay_romfs, h->overlay_exefs);
             host_dress(h);
         } else if (L->count < MAX_GAMES - 1) {
+            if (!program) program = folder_program(h->dir);
+            host_note("host %s: SeedSwap doesn't know the game in %s (state.ini says \"%s\", romfs.bin %lld bytes, "
+                      "program %016llx)", h->hex, h->dir, h->active_id, (long long)h->overlay_romfs,
+                      (unsigned long long)program);
             Game *g = &L->games[L->count++];
             memset(g, 0, sizeof(*g));
             snprintf(g->id, sizeof(g->id), "unknown");
             g->version_code = -1;
             snprintf(g->name, sizeof(g->name), "Unrecognised game");
-            snprintf(g->notes, sizeof(g->notes),
-                     "SeedSwap doesn't know the game in %s's folder (state.ini says \"%s\"). Push it again from the PC.",
-                     h->name, h->active_id[0] ? h->active_id : "nothing");
+            snprintf(g->notes, sizeof(g->notes), "SeedSwap doesn't know the game in %s's folder.", h->name);
             g->romfs_size = h->overlay_romfs;
             g->exefs_size = h->overlay_exefs;
             g->unknown = true;
@@ -847,7 +938,9 @@ bool lib_mods_apply(Library *L, int idx, const ModSet *set, ProgressFn cb, ModRe
     const Host *h = lib_game_host(L, g);
     snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, g->id);
     snprintf(folder, sizeof(folder), "%s", h ? h->dir : gdir);
-    return mods_apply(folder, gdir, g->title_id, set, cb, res, err, errn);
+    bool ok = mods_apply(folder, gdir, g->title_id, set, cb, res, err, errn);
+    record_folder_sizes(g, folder);
+    return ok;
 }
 
 const char *lib_console_name(uint64_t id) {
@@ -974,7 +1067,7 @@ static const char *switch_blocker(const Library *L, int idx, bool moving) {
     bool saveless = !moving && !L->play_user_has_save && switch_own(L, idx);
     if (!L->play_user_set && !saveless) return "Choose who plays first: Saves tab, Y.";
     if (lib_active(L) >= 0 && L->games[lib_active(L)].unknown)
-        return "The active game isn't known to SeedSwap. Push it again from the PC first so it isn't lost.";
+        return "SeedSwap doesn't know the active game. Pick it in the Library and press A to add it there first.";
     if (!g->builtin && !g->parked && !moving) return "This game's files are missing from the SD card.";
     if (uid_protected(&L->play_user) && !saveless)
         return "The play user can't be used. Pick another in Saves (Y).";
@@ -1373,9 +1466,66 @@ bool lib_switch(Library *L, int idx, ProgressFn cb, char *err, size_t errn) {
             }
         }
     }
+    if (!to->builtin) record_folder_sizes(to, H->dir);
     if (klfs_note[0] && strlen(L->switch_note) + strlen(klfs_note) + 2 < sizeof(L->switch_note))
         snprintf(L->switch_note + strlen(L->switch_note), sizeof(L->switch_note) - strlen(L->switch_note), "%s%s",
                  L->switch_note[0] ? " " : "", klfs_note);
+    return true;
+}
+
+// A game SeedSwap doesn't know in a host's folder becomes a library game as it is: its files and the play user's
+// save stay where they are, so it can be switched out like any other.
+bool lib_adopt_unknown(Library *L, int idx, char *err, size_t errn) {
+    Game *g = &L->games[idx];
+    if (!g->unknown || g->host < 0 || g->host >= L->hs.count) {
+        snprintf(err, errn, "SeedSwap knows this game already.");
+        return false;
+    }
+    Host *h = &L->hs.list[g->host];
+    uint64_t program = folder_program(h->dir);
+    bool copy = false;
+    for (int i = 0; i < L->count; i++)
+        copy |= !L->games[i].unknown && !L->games[i].builtin && L->games[i].title_id == program;
+    if (program == h->id && !copy) program = 0;   // the host's NPDM (converted before 1.2.0): not the game's own
+    char id[24] = "", gdir[160] = "", when[32];
+    for (int n = 1; n < 100 && !id[0]; n++) {
+        if (!program) snprintf(id, sizeof(id), "kept-%d", n);
+        else if (n == 1) snprintf(id, sizeof(id), "%016llx", (unsigned long long)program);
+        else snprintf(id, sizeof(id), "%016llx-%d", (unsigned long long)program, n);
+        snprintf(gdir, sizeof(gdir), "%s/%s", GAMES_DIR, id);
+        if (vfs_stat(VFS_SD, gdir, NULL, NULL) == 0) id[0] = 0;
+    }
+    if (!id[0]) {
+        snprintf(err, errn, "The library has no free name for it.");
+        return false;
+    }
+    plat_now(when, sizeof(when), false);
+    const char *name = program ? lib_console_name(program) : "";
+    for (int i = 0; i < L->count && program && !name[0]; i++)   // another copy of it in the library
+        if (L->games[i].title_id == program && !L->games[i].unknown && lib_name_ok(L->games[i].name))
+            name = L->games[i].name;
+    char ini[800], tid[40] = "", p[200];
+    if (program) snprintf(tid, sizeof(tid), "title_id=%016llx\n", (unsigned long long)program);
+    snprintf(ini, sizeof(ini),
+             "id=%s\nname=%s\n%sromfs_size=%lld\nexefs_size=%lld\nsource=%s's folder\nadded=%s\n"
+             "notes=SeedSwap didn't know this game in %s's folder, so it was added as it was.\n",
+             id, name, tid, (long long)g->romfs_size, (long long)g->exefs_size,
+             h->name, when, h->name);
+    snprintf(p, sizeof(p), "%s/game.ini", gdir);
+    if (!mkdirs(VFS_SD, gdir) || !write_text(VFS_SD, p, ini)) {
+        snprintf(err, errn, "%s could not be written: %s", p, vfs_last_error());
+        return false;
+    }
+    char was[24];
+    snprintf(was, sizeof(was), "%s", h->active_id);
+    snprintf(h->active_id, sizeof(h->active_id), "%s", id);
+    if (!write_state(L, 0)) {
+        snprintf(h->active_id, sizeof(h->active_id), "%s", was);
+        snprintf(err, errn, "state.ini could not be written: %s", vfs_last_error());
+        return false;
+    }
+    app_log("host %s: the game in %s added to the library as %s (program %016llx)", h->hex, h->dir, id,
+            (unsigned long long)program);
     return true;
 }
 

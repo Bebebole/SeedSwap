@@ -312,6 +312,40 @@ static uint8_t *small_romfs(const StagePfsFile *f, int n, size_t *size) {
     return img;
 }
 
+typedef struct {
+    uint8_t *p;
+    size_t at;
+} Mem;
+
+static bool mem_sink(void *ctx, const void *data, size_t n) {
+    Mem *m = ctx;
+    memcpy(m->p + m->at, data, n);
+    m->at += n;
+    return true;
+}
+
+bool nupkg_control_nca(const StagePfsFile *f, int n, uint64_t id, uint8_t **out, size_t *size) {
+    StubNca nca;
+    memset(&nca, 0, sizeof(nca));
+    size_t romfs_size = 0;
+    uint8_t *romfs = small_romfs(f, n, &romfs_size);
+    bool ok = romfs && ivfc_section(&nca, romfs, romfs_size);
+    if (ok) {
+        nca_finish(&nca, NCA_CONTROL, id);
+        Mem m = {malloc((size_t)nca.size), 0};
+        ok = m.p && nca_emit(&nca, mem_sink, &m);
+        if (ok) {
+            *out = m.p;
+            *size = (size_t)nca.size;
+        } else {
+            free(m.p);
+        }
+    }
+    nca_free(&nca);
+    free(romfs);
+    return ok;
+}
+
 // control.nacp as NSP Box makes one up, but with the game's name, a publisher (so the name is taken as it is),
 // American English as its one language (the one icon) and the dump's display version. Save sizes
 // and video capture stay 0: Add to HOME gives such control data its save and turns clips on.

@@ -847,7 +847,8 @@ int home_control_invalidate(uint64_t app) { (void)app; return home_failed("home_
 int home_version_list_read(VersionEntry *out, uint32_t max, uint32_t *count) {
     *count = 0;
     char path[600];
-    if (home_failed("home_version_list_read") || home_path(path, sizeof(path), "avm", "version-list", ".bin")) return -1;
+    if (home_failed("home_version_list_read") || home_path(path, sizeof(path), "avm", "version-list", ".bin"))
+        return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     *count = (uint32_t)fread(out, sizeof(*out), max, f);

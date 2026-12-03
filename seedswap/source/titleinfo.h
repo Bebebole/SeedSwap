@@ -37,6 +37,9 @@ int titleinfo_host_policy(const char *host, const char *path);
 // Any JPEG or PNG made into a HOME icon: cropped to a square, scaled to 384 x 384 with Lanczos-3, a baseline JPEG.
 // *jpeg is malloc'd.
 bool titleinfo_icon_from_image(const uint8_t *data, size_t n, uint8_t **jpeg, size_t *jn);
+// The icon in at most max bytes: kept when it fits, else saved again at a lower JPEG quality (85 down to 40).
+// *jpeg is then replaced (malloc'd). False when it can't be read or doesn't fit even then.
+bool titleinfo_icon_fit(uint8_t **jpeg, size_t *jn, size_t max);
 
 // Downloads (plat_https_get). err says why when they return false. progress (optional) gets the bytes read and
 // the total when known.

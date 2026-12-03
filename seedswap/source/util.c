@@ -127,7 +127,13 @@ bool read_blob(VfsRoot r, const char *path, size_t max, void **out, size_t *len)
 
 char *read_text(VfsRoot r, const char *path, size_t max) {
     void *b = NULL;
-    return read_blob(r, path, max, &b, NULL) ? b : NULL;
+    if (read_blob(r, path, max, &b, NULL)) return b;
+    char tmp[600];
+    bool dir = false;
+    if ((size_t)snprintf(tmp, sizeof(tmp), "%s.new", path) < sizeof(tmp) && vfs_stat(r, path, &dir, NULL) != 0 &&
+        read_blob(r, tmp, max, &b, NULL))
+        return b;
+    return NULL;
 }
 
 const char *title_keys_path(void) {
@@ -168,8 +174,7 @@ char *keys_read(const char *keys_path) {
     return both;
 }
 
-bool write_text(VfsRoot r, const char *path, const char *text) {
-    size_t n = strlen(text);
+static bool write_whole(VfsRoot r, const char *path, const char *text, size_t n) {
     bool dir = false;
     if (vfs_stat(r, path, &dir, NULL) == 0) vfs_delete(r, path);
     if (vfs_create(r, path, (int64_t)n) != 0) return false;
@@ -178,6 +183,24 @@ bool write_text(VfsRoot r, const char *path, const char *text) {
     bool ok = vfs_write(f, 0, text, n) == 0 && vfs_flush(f) == 0;
     vfs_close(f);
     return ok;
+}
+
+// The text goes to <path>.new first: a console stopped half way leaves the old file or the new one whole, never
+// an empty or missing game.ini or state.ini (read_text takes <path>.new when <path> is gone).
+bool write_text(VfsRoot r, const char *path, const char *text) {
+    size_t n = strlen(text);
+    char tmp[600];
+    if ((size_t)snprintf(tmp, sizeof(tmp), "%s.new", path) >= sizeof(tmp)) return write_whole(r, path, text, n);
+    if (!write_whole(r, tmp, text, n)) {
+        vfs_delete(r, tmp);
+        return false;
+    }
+    bool dir = false;
+    if (vfs_stat(r, path, &dir, NULL) == 0 && vfs_delete(r, path) != 0) {
+        vfs_delete(r, tmp);
+        return false;
+    }
+    return vfs_rename(r, tmp, path) == 0;
 }
 
 static char g_log[16384];

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // A game dump installed as a real console title, with its own HOME menu icon. The dump's NCAs go to
 // the SD card through ncm as they are, except the header of an NCA that has a title key (moved into
-// its key area, as a standard-crypto NCA) or the cartridge mark; content lists go to ncm's database
-// and the record to ns. FS's header signature check has to be off: kaiHEN's signature patches (klfs.h, level
-// 3), which SeedSwap turns on when it installs a game. Loader gets the original header's signature from
-// code_verification.bin in the game's kaiHEN folder.
+// its key area, as a standard-crypto NCA) or the cartridge mark, and control data given another icon (made
+// again in clear); content lists go to ncm's database and the record to ns. FS's header signature check has
+// to be off: kaiHEN's signature patches (klfs.h, level 3), which SeedSwap turns on when it installs a game.
+// Loader gets the original header's signature from code_verification.bin in the game's kaiHEN folder.
 // SeedSwap never installs over a title it did not install; its own installs are listed in
 // SD:/seedswap/home/<app>.ini, which is what home_remove undoes.
 #pragma once
@@ -16,6 +16,7 @@
 // HOME_DIR (util.h): SS_ROOT/home
 #define HOME_OLD_CODEINFO_DIR "/ns2jb-modloader/codeinfo"   // where SeedSwap's old loader read them
 #define HOME_MAX_INSTALLS 64
+#define HOME_ICON_MAX 0x20000   // the icon space of a Switch 1 game's control data
 
 typedef struct {
     uint64_t app_id;
@@ -28,15 +29,17 @@ typedef struct {
     int code_infos;            // Program NCAs Loader needs the original signature for
     bool complete;             // false: an install that stopped part way (remove it)
     char signer[64];           // a Switch 2 game dumped in clear: the Switch 2 host whose signature it starts with
+    int icon;                  // home_install's icon: 1 put in, -1 the dump's kept (it couldn't be), 0 none given
 } HomeInstall;
 
 // What installing would take, without writing anything. False with a sentence in err when it cannot be done.
 bool home_check(const char *base_path, const char *update_path, const char *keys_path, HomeInstall *out, char *err,
                 size_t errn);
 // Installs a base game dump (and its update, may be NULL or "") as a console title. Stops when cb returns
-// false; everything written so far is then removed again.
-bool home_install(const char *base_path, const char *update_path, const char *keys_path, ProgressFn cb,
-                  HomeInstall *out, char *err, size_t errn);
+// false; everything written so far is then removed again. icon (a JPEG, at most HOME_ICON_MAX bytes; NULL: the
+// dump's) replaces every icon in its control data; the dump's stays where it can't (out->icon says).
+bool home_install(const char *base_path, const char *update_path, const char *keys_path, const uint8_t *icon,
+                  size_t icon_n, ProgressFn cb, HomeInstall *out, char *err, size_t errn);
 // SeedSwap's own installs (from SD:/seedswap/home), at most max.
 int home_list(HomeInstall *out, int max);
 // Once a run, under a kaiHEN with signature patches: the games an older SeedSwap put on HOME for its loader

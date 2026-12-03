@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "stage.h"
 #include "util.h"
 
 // NUPKG_DIR (util.h): SS_ROOT/home-build
@@ -18,3 +19,6 @@
 // icon.
 bool nupkg_build(const char *nup_path, const char *name, const char *publisher, const uint8_t *icon, size_t icon_size,
                  char *out_path, size_t outn, ProgressFn cb, char *err, size_t errn);
+// A Control NCA in clear, made as nupkg_build makes its own, holding the files f (control.nacp, the icons) in its
+// RomFS root, for program id: *out (malloc'd) is the whole NCA, its header in clear. False: not enough memory.
+bool nupkg_control_nca(const StagePfsFile *f, int n, uint64_t id, uint8_t **out, size_t *size);

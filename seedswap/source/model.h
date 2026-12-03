@@ -114,6 +114,9 @@ const char *lib_switch_blocker(const Library *L, int idx);  // NULL when switchi
 // must only be started on the play user.
 bool lib_host_unguarded(const Library *L);
 bool lib_switch(Library *L, int idx, ProgressFn cb, char *err, size_t errn);
+// An "Unrecognised game" (a host's folder holds files SeedSwap doesn't know) added to the library as it is, as the
+// host's active game.
+bool lib_adopt_unknown(Library *L, int idx, char *err, size_t errn);
 bool saves_backup_now(Library *L, const char *why, ProgressFn cb, char *err, size_t errn);
 bool saves_restore(Library *L, int backup, ProgressFn cb, char *err, size_t errn);
 bool uid_protected(const Uid *u);   // a user that can never be the play user (users.h)

@@ -60,8 +60,9 @@ through a host. Read the ban warning at the top first.
 
 1. Copy the game's dump to `SD:/switch/seedswap/nsp/`, with its update if you have one, and your
    `prod.keys` to `SD:/switch/prod.keys`.
-2. In SeedSwap, open **HOME**, pick **Add a game to HOME** and choose the dump. Check the name, version
-   and size, then press **A**. For a .nup you can first type a name, pick an icon or download both.
+2. In SeedSwap, open **HOME**, pick **Add a game to HOME** and choose the dump. Choose its icon: the
+   dump's own, one downloaded from Nintendo's store, or a picture from `SD:/switch/seedswap/icons/`. For a
+   .nup you can also type a name or download it. Then check the name, version and size and press **A**.
 3. The first time, SeedSwap puts its kaiHEN plugin on the SD card and asks you to restart. Restart,
    start kaiHEN, open SeedSwap and do step 2 again.
 4. Start the game from HOME.
@@ -69,6 +70,7 @@ through a host. Read the ban warning at the top first.
 - It starts only while kaiHEN runs. After every restart, start kaiHEN and open SeedSwap once, then start
   the game.
 - It has its own save, separate from the copy in SeedSwap's library.
+- If a new icon doesn't show on HOME, add the game again with the dump's own icon (**X** on the icon row).
 - To take it off HOME, pick it in **HOME**, choose **Remove from HOME**. Its save is kept.
 - If HOME keeps asking to update it, choose **Hide the update notice**. **Y** on the HOME page undoes
   that.
@@ -85,7 +87,7 @@ through a host. Read the ban warning at the top first.
 
 | Folder | What |
 |---|---|
-| `SD:/switch/seedswap/` | your dumps (`nsp/`), games, saves, backups and mods |
+| `SD:/switch/seedswap/` | your dumps (`nsp/`), games, saves, backups, mods and HOME icons (`icons/`) |
 | `SD:/config/seedswap/` | `config.ini` and `log.txt` |
 
 A card that has an `SD:/seedswap/` folder from an older SeedSwap keeps everything there. Use

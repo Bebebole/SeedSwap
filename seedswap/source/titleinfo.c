@@ -327,6 +327,27 @@ bool titleinfo_icon_from_image(const uint8_t *data, size_t n, uint8_t **jpeg, si
     return true;
 }
 
+bool titleinfo_icon_fit(uint8_t **jpeg, size_t *jn, size_t max) {
+    if (*jn <= max) return true;
+    int w = 0, h = 0, c = 0;
+    unsigned char *px = *jn <= 64u * 1024 * 1024 ? stbi_load_from_memory(*jpeg, (int)*jn, &w, &h, &c, 3) : NULL;
+    if (!px) return false;
+    for (int q = 85; q >= 40; q -= 5) {
+        Buf b = {0};
+        int ok = stbi_write_jpg_to_func(buf_put, &b, w, h, 3, px, q);
+        if (ok && !b.fail && b.n && b.n <= max) {
+            stbi_image_free(px);
+            free(*jpeg);
+            *jpeg = b.p;
+            *jn = b.n;
+            return true;
+        }
+        free(b.p);
+    }
+    stbi_image_free(px);
+    return false;
+}
+
 // A baseline JPEG (SOF0) of size x size, colour or grey.
 static bool baseline_jpeg_of_size(const uint8_t *d, size_t n, int size) {
     if (n < 4 || d[0] != 0xff || d[1] != 0xd8) return false;

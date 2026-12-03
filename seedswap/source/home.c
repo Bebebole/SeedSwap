@@ -12,6 +12,7 @@
 #include "hosts.h"
 #include "nsp.h"
 #include "nup.h"
+#include "nupkg.h"
 #include "pkg.h"
 #include "stage.h"
 
@@ -104,6 +105,9 @@ typedef struct {
     int info_count;
     HomeInstall info;
     Donor donor;       // a Switch 2 game stored in clear: whose signature it starts with (npdm NULL: none needed)
+    const uint8_t *icon;
+    size_t icon_n;
+    bool icon_used, icon_kept;
 } Job;
 
 static bool exefs_npdm(Nca *n, uint8_t **out, size_t *size, uint64_t *room);
@@ -669,54 +673,105 @@ static void block_hash(const uint8_t *piece, size_t len, size_t bs, int mode, ui
     fsha256_final(&c, out);
 }
 
-// CONTROL_NO_BCAT | CONTROL_SAVE | CONTROL_NAME | CONTROL_CLIPS: what the deltas and h now change (BCAT taken
-// out, an account save given, made-up names spaced, clips allowed; name: the new name, at least 0x200 bytes);
-// 0: nothing to change, or a layout this does not handle (the NCA is then copied as it is).
-static int control_fix(Nca *n, uint8_t h[0xc00], Deltas *ds, char *name) {
+// Control data's section 0: a RomFS under a hash tree, with its levels (the data level last). False for a layout
+// this does not handle.
+typedef struct {
     NcaSection s;
-    if (!nca_section(n, 0, 0, &s) || s.sparse || (s.encryption != 1 && s.encryption != 3) || memcmp(s.fs + 8, "IVFC", 4))
-        return 0;
-    uint32_t layers = rd32(s.fs + 0x14);
-    if (rd32(s.fs + 0x10) != 0x20 || layers < 2 || layers > 7) return 0;
-    int levels = (int)layers - 1, data = levels - 1;
+    int levels;
     uint64_t off[6], size[6], bs[6];
-    for (int i = 0; i < levels; i++) {
-        const uint8_t *l = s.fs + 0x18 + 0x18 * i;
+} Tree;
+
+static bool tree_open(Nca *n, Tree *t) {
+    NcaSection *s = &t->s;
+    if (!nca_section(n, 0, 0, s) || s->sparse || (s->encryption != 1 && s->encryption != 3) || memcmp(s->fs + 8, "IVFC", 4))
+        return false;
+    uint32_t layers = rd32(s->fs + 0x14);
+    if (rd32(s->fs + 0x10) != 0x20 || layers < 2 || layers > 7) return false;
+    t->levels = (int)layers - 1;
+    for (int i = 0; i < t->levels; i++) {
+        const uint8_t *l = s->fs + 0x18 + 0x18 * i;
         uint32_t log2 = rd32(l + 0x10);
-        off[i] = rd64(l);
-        size[i] = rd64(l + 8);
-        if (log2 < 9 || log2 > 24 || !size[i] || off[i] + size[i] > s.end - s.start) return 0;
-        bs[i] = (uint64_t)1 << log2;
+        t->off[i] = rd64(l);
+        t->size[i] = rd64(l + 8);
+        if (log2 < 9 || log2 > 24 || !t->size[i] || t->off[i] + t->size[i] > s->end - s->start) return false;
+        t->bs[i] = (uint64_t)1 << log2;
     }
-    if (size[data] > 64u * 1024 * 1024) return 0;
-    uint8_t *img = malloc((size_t)size[data]);
-    if (!img || !nca_section_read(n, &s, off[data], img, (size_t)size[data])) {
+    return t->size[t->levels - 1] <= 64u * 1024 * 1024;
+}
+
+// The RomFS image (the data level), malloc'd; NULL when it can't be read.
+static uint8_t *tree_data(Nca *n, const Tree *t) {
+    int d = t->levels - 1;
+    uint8_t *img = malloc((size_t)t->size[d]);
+    if (img && !nca_section_read(n, &t->s, t->off[d], img, (size_t)t->size[d])) {
         free(img);
-        return 0;
+        return NULL;
     }
-    size_t nacp_len = 0;
-    const uint8_t *nacp = pkg_romfs_file(img, (size_t)size[data], "control.nacp", &nacp_len);
+    return img;
+}
+
+// What a control.nacp (at least 0x4000 bytes) needs: CONTROL_NO_BCAT | CONTROL_SAVE | CONTROL_NAME | CONTROL_CLIPS
+// (BCAT taken out, an account save given, made-up names spaced, clips allowed). name gets the new name when it
+// has none yet (at least 0x200 bytes).
+static int nacp_what(const uint8_t *nacp, char *name) {
     static const uint8_t zero[NACP_BCAT_PASS_LEN];
     int what = 0;
-    if (nacp && nacp_len >= 0x4000) {
-        if (rd64(nacp + NACP_BCAT_SIZE) || memcmp(nacp + NACP_BCAT_PASS, zero, NACP_BCAT_PASS_LEN)) what |= CONTROL_NO_BCAT;
-        if (!rd64(nacp + NACP_SAVE_USER) && !rd64(nacp + NACP_SAVE_USER + 8) && !rd64(nacp + NACP_SAVE_DEVICE) &&
-            !rd64(nacp + NACP_SAVE_USER_MAX) && !rd64(nacp + NACP_CACHE_SIZE))
-            what |= CONTROL_SAVE;
-        bool named = pkg_name_made_up(nacp);
-        if ((what & CONTROL_SAVE || named) && !nacp[NACP_VIDEO_CAPTURE]) what |= CONTROL_CLIPS;
-        if (named) {
-            for (int i = 0; i < 16; i++) {
-                char words[0x200];
-                const char *e = (const char *)nacp + i * 0x300;
-                pkg_name_words(e, 0x200, words, sizeof(words));
-                if (words[0] && strncmp(words, e, 0x200)) {
-                    what |= CONTROL_NAME;
-                    if (!name[0]) memcpy(name, words, sizeof(words));
-                }
+    if (rd64(nacp + NACP_BCAT_SIZE) || memcmp(nacp + NACP_BCAT_PASS, zero, NACP_BCAT_PASS_LEN)) what |= CONTROL_NO_BCAT;
+    if (!rd64(nacp + NACP_SAVE_USER) && !rd64(nacp + NACP_SAVE_USER + 8) && !rd64(nacp + NACP_SAVE_DEVICE) &&
+        !rd64(nacp + NACP_SAVE_USER_MAX) && !rd64(nacp + NACP_CACHE_SIZE))
+        what |= CONTROL_SAVE;
+    bool named = pkg_name_made_up(nacp);
+    if ((what & CONTROL_SAVE || named) && !nacp[NACP_VIDEO_CAPTURE]) what |= CONTROL_CLIPS;
+    if (named) {
+        for (int i = 0; i < 16; i++) {
+            char words[0x200];
+            const char *e = (const char *)nacp + i * 0x300;
+            pkg_name_words(e, 0x200, words, sizeof(words));
+            if (words[0] && strncmp(words, e, 0x200)) {
+                what |= CONTROL_NAME;
+                if (!name[0]) memcpy(name, words, sizeof(words));
             }
         }
     }
+    return what;
+}
+
+// Makes those changes in c, the NACP (only the bytes they touch need be there).
+static void nacp_apply(uint8_t *c, int what) {
+    if (what & CONTROL_NO_BCAT) {
+        wr64(c + NACP_BCAT_SIZE, 0);
+        memset(c + NACP_BCAT_PASS, 0, NACP_BCAT_PASS_LEN);
+    }
+    if (what & CONTROL_SAVE) {
+        wr64(c + NACP_SAVE_USER, MADE_UP_SAVE);
+        wr64(c + NACP_SAVE_USER + 8, MADE_UP_JOURNAL);
+        if (!rd64(c + NACP_TEMP_SIZE)) wr64(c + NACP_TEMP_SIZE, MADE_UP_TEMP);
+    }
+    if (what & CONTROL_CLIPS) c[NACP_VIDEO_CAPTURE] = 2;
+    if (what & CONTROL_NAME) {
+        for (int i = 0; i < 16; i++) {
+            char words[0x200];
+            pkg_name_words((const char *)c + i * 0x300, 0x200, words, sizeof(words));
+            if (!words[0]) continue;
+            memset(c + i * 0x300, 0, 0x200);
+            memcpy(c + i * 0x300, words, strlen(words));
+        }
+    }
+}
+
+// nacp_what's changes made in place, as deltas and the section's new master hash in h. Returns what they change;
+// 0: nothing to change, or a layout this does not handle (the NCA is then copied as it is).
+static int control_fix(Nca *n, uint8_t h[0xc00], Deltas *ds, char *name) {
+    Tree t;
+    if (!tree_open(n, &t)) return 0;
+    NcaSection s = t.s;
+    int data = t.levels - 1;
+    const uint64_t *off = t.off, *size = t.size, *bs = t.bs;
+    uint8_t *img = tree_data(n, &t);
+    if (!img) return 0;
+    size_t nacp_len = 0;
+    const uint8_t *nacp = pkg_romfs_file(img, (size_t)size[data], "control.nacp", &nacp_len);
+    int what = nacp && nacp_len >= 0x4000 ? nacp_what(nacp, name) : 0;
     if (!what) {
         free(img);
         return 0;
@@ -732,26 +787,7 @@ static int control_fix(Nca *n, uint8_t h[0xc00], Deltas *ds, char *name) {
     if (ok) {
         memcpy(old, img + start, (size_t)(end - start));
         memcpy(cur, old, (size_t)(end - start));
-        uint8_t *c = cur + (at - start);   // control.nacp in cur (only [lo, hi) of it is inside)
-        if (what & CONTROL_NO_BCAT) {
-            wr64(c + NACP_BCAT_SIZE, 0);
-            memset(c + NACP_BCAT_PASS, 0, NACP_BCAT_PASS_LEN);
-        }
-        if (what & CONTROL_SAVE) {
-            wr64(c + NACP_SAVE_USER, MADE_UP_SAVE);
-            wr64(c + NACP_SAVE_USER + 8, MADE_UP_JOURNAL);
-            if (!rd64(c + NACP_TEMP_SIZE)) wr64(c + NACP_TEMP_SIZE, MADE_UP_TEMP);
-        }
-        if (what & CONTROL_CLIPS) c[NACP_VIDEO_CAPTURE] = 2;
-        if (what & CONTROL_NAME) {
-            for (int i = 0; i < 16; i++) {
-                char words[0x200];
-                pkg_name_words((const char *)c + i * 0x300, 0x200, words, sizeof(words));
-                if (!words[0]) continue;
-                memset(c + i * 0x300, 0, 0x200);
-                memcpy(c + i * 0x300, words, strlen(words));
-            }
-        }
+        nacp_apply(cur + (at - start), what);   // control.nacp in cur (only [lo, hi) of it is inside)
     }
     free(img);
     uint8_t *fs = h + 0x400 + 0x200 * s.index;
@@ -806,6 +842,71 @@ static int control_fix(Nca *n, uint8_t h[0xc00], Deltas *ds, char *name) {
         return 0;
     }
     return what;
+}
+
+#define CONTROL_FILES 32
+
+// The control data made again in clear (nupkg_control_nca) with icon as each of its icon_<language>.dat, and its
+// control.nacp changed as control_fix changes it (*what, name). NULL with why when it can't be: the dump's control
+// data is used then.
+static uint8_t *control_icon(Nca *n, const uint8_t *icon, size_t icon_n, size_t *size, int *what, char *name, char *why,
+                             size_t whyn) {
+    *what = 0;
+    Tree t;
+    if (!tree_open(n, &t)) {
+        snprintf(why, whyn, "its control data is laid out in a way SeedSwap doesn't rebuild");
+        return NULL;
+    }
+    size_t img_n = (size_t)t.size[t.levels - 1];
+    uint8_t *img = tree_data(n, &t), *nacp = NULL, *out = NULL;
+    StagePfsFile f[CONTROL_FILES];
+    char names[CONTROL_FILES][64];
+    int count = 0, icons = 0;
+    uint64_t fmo = 0, fms = 0, fdo = 0;
+    snprintf(why, whyn, "its control data can't be read");
+    if (!img || img_n < 0x50 || rd64(img) != 0x50) goto done;
+    fmo = rd64(img + 0x38);
+    fms = rd64(img + 0x40);
+    fdo = rd64(img + 0x48);
+    if (fmo > img_n || fms > img_n - fmo || fdo > img_n) goto done;
+    for (uint64_t pos = 0; pos + 0x20 <= fms;) {
+        const uint8_t *m = img + fmo + pos;
+        uint64_t at = rd64(m + 8), sz = rd64(m + 16);
+        uint32_t nlen = rd32(m + 0x1c);
+        if (nlen > fms - pos - 0x20 || at > img_n - fdo || sz > img_n - fdo - at) goto done;
+        if (rd32(m) != 0 || nlen >= sizeof(names[0]) || count == CONTROL_FILES) {
+            snprintf(why, whyn, "its control data holds files SeedSwap doesn't rebuild");
+            goto done;
+        }
+        memcpy(names[count], m + 0x20, nlen);
+        names[count][nlen] = 0;
+        const char *fn = names[count];
+        const uint8_t *data = img + fdo + at;
+        size_t len = (size_t)sz;
+        if (!strcmp(fn, "control.nacp") && !nacp) {
+            if (len < 0x4000 || !(nacp = malloc(len))) goto done;
+            memcpy(nacp, data, len);
+            *what = nacp_what(nacp, name);
+            nacp_apply(nacp, *what);
+            data = nacp;
+        } else if (nlen > 9 && !strncmp(fn, "icon_", 5) && !strcmp(fn + nlen - 4, ".dat")) {
+            data = icon;
+            len = icon_n;
+            icons++;
+        }
+        f[count++] = (StagePfsFile){fn, data, len};
+        pos += 0x20 + ((nlen + 3) & ~3u);
+    }
+    if (!nacp || !icons) {
+        snprintf(why, whyn, "its control data has no %s", nacp ? "icon" : "control.nacp");
+        goto done;
+    }
+    if (!nupkg_control_nca(f, count, rd64(n->header + 0x210), &out, size)) snprintf(why, whyn, "not enough memory");
+done:
+    free(nacp);
+    free(img);
+    if (!out) *what = 0;
+    return out;
 }
 
 // ---- Switch 2 games stored in clear: a Switch 2 host's signature
@@ -1246,8 +1347,24 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
     if (changed < 0) { nca_close(&n); return false; }
     Deltas ds = {0};
     char made_up_name[0x200] = "";
-    int control = h[0x205] == NCA_CONTROL ? control_fix(&n, h, &ds, made_up_name) : 0;
-    if (control) changed = 1;
+    int control = 0;
+    uint8_t *built = NULL;
+    size_t built_n = 0;
+    if (h[0x205] == NCA_CONTROL && j->icon) {
+        char why[160];
+        if (!it->pkg->have_header_key) snprintf(why, sizeof(why), "prod.keys is needed for a new icon");
+        else built = control_icon(&n, j->icon, j->icon_n, &built_n, &control, made_up_name, why, sizeof(why));
+        if (built) {
+            app_log("HOME: %s: control data made again with the chosen icon (%zu bytes)", n.e->name, j->icon_n);
+            memcpy(h, built, sizeof(h));
+            j->icon_used = true;
+        } else {
+            app_log("HOME: %s: the dump's icon kept: %s", n.e->name, why);
+            j->icon_kept = true;
+        }
+    }
+    if (h[0x205] == NCA_CONTROL && !built) control = control_fix(&n, h, &ds, made_up_name);
+    if (control || built) changed = 1;
     if (control & CONTROL_NO_BCAT) app_log("HOME: %s: control data says the game has no BCAT", n.e->name);
     if (control & CONTROL_SAVE)
         app_log("HOME: %s: control data had no save sizes; account save 256 MiB, journal 128 MiB, temporary storage "
@@ -1315,9 +1432,12 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
             e[0x20 + 0x1a0] = 1;
         }
     }
+    uint64_t total = built ? built_n : n.size;
+    it->size = total;
     uint8_t ph[16];
-    if (home_placeholder_create(it->id, ph, (int64_t)n.size)) {
+    if (home_placeholder_create(it->id, ph, (int64_t)total)) {
         snprintf(err, errn, "No room for the game data could be made (%s).", home_last_error());
+        free(built);
         deltas_free(&ds);
         nca_close(&n);
         return false;
@@ -1329,10 +1449,12 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
     char text[80];
     snprintf(text, sizeof(text), "Copying game data (%d of %d)", index + 1, j->item_count);
     uint64_t t0 = plat_ms();
-    for (uint64_t off = 0; ok && off < n.size;) {
-        size_t k = n.size - off < CHUNK ? (size_t)(n.size - off) : CHUNK;
+    for (uint64_t off = 0; ok && off < total;) {
+        size_t k = total - off < CHUNK ? (size_t)(total - off) : CHUNK;
         uint8_t *buf = wb_buf(w);
-        if (!nca_read_raw(&n, off, buf, k)) {
+        if (built) {
+            memcpy(buf, built + off, k);
+        } else if (!nca_read_raw(&n, off, buf, k)) {
             snprintf(err, errn, "The dump could not be read (%s).", vfs_last_error());
             ok = false;
             break;
@@ -1359,10 +1481,11 @@ static bool install_item(Job *j, int index, ProgressFn cb, int64_t *done, bool *
     if (ok) {
         uint64_t ms = plat_ms() - t0;
         app_log("HOME: %s copied in %.1f s (%.0f MB/s), %s, waited %.1f s for the card", n.e->name, (double)ms / 1000,
-                ms ? (double)n.size / 1e3 / (double)ms : 0.0, wb_threaded(w) ? "written behind" : "written in one thread",
+                ms ? (double)total / 1e3 / (double)ms : 0.0, wb_threaded(w) ? "written behind" : "written in one thread",
                 (double)wb_wait_ms(w) / 1000);
     }
     wb_free(w);   // the writer is done with the placeholder after this
+    free(built);
     deltas_free(&ds);
     nca_close(&n);
     if (ok && home_content_register(it->id, ph)) {
@@ -1419,6 +1542,11 @@ static uint8_t *meta_blob(const Job *j, const Meta *m, size_t *size) {
         const uint8_t *rec = c + 0x20 + ext + 0x38 * r;
         if (rec[0x36] == 6) continue;
         memcpy(info, rec + 0x20, 0x18);
+        for (int k = 0; k < j->item_count; k++)   // as installed: control data made again has another size
+            if (!memcmp(j->items[k].id, rec + 0x20, 16)) {
+                wr32(info + 0x10, (uint32_t)j->items[k].size);
+                info[0x14] = (uint8_t)(j->items[k].size >> 32);
+            }
         info += 0x18;
     }
     memcpy(info, c + 0x20 + ext + 0x38 * (size_t)records, 0x10 * (size_t)metas + data);
@@ -1565,8 +1693,8 @@ bool home_check(const char *base_path, const char *update_path, const char *keys
     return ok;
 }
 
-bool home_install(const char *base_path, const char *update_path, const char *keys_path, ProgressFn cb,
-                  HomeInstall *out, char *err, size_t errn) {
+bool home_install(const char *base_path, const char *update_path, const char *keys_path, const uint8_t *icon,
+                  size_t icon_n, ProgressFn cb, HomeInstall *out, char *err, size_t errn) {
     if (!home_check(base_path, update_path, keys_path, NULL, err, errn)) return false;
     if (plat_signature_patches() != 1) {
         int rc = plat_signature_patches_set(true);
@@ -1580,6 +1708,9 @@ bool home_install(const char *base_path, const char *update_path, const char *ke
     Job *j = calloc(1, sizeof(Job));
     if (!j) { snprintf(err, errn, "Not enough memory."); return false; }
     if (!job_open(base_path, update_path, keys_path, j, err, errn)) { free(j); return false; }
+    j->icon = icon && icon_n && icon_n <= HOME_ICON_MAX ? icon : NULL;
+    j->icon_n = j->icon ? icon_n : 0;
+    if (icon && !j->icon) app_log("HOME: the dump's icon kept: the chosen one is over %u KB", HOME_ICON_MAX / 1024);
     uint64_t app = j->info.app_id;
     bool ok = false, stopped = false, wrote = false;
     char path[96], e2[300];
@@ -1632,6 +1763,7 @@ bool home_install(const char *base_path, const char *update_path, const char *ke
     if (home_control_invalidate(app)) app_log("HOME: name cache not cleared (%s)", home_last_error());
     if (!write_ini(j, true)) app_log("HOME: %s not marked complete (%s)", path, vfs_last_error());
     j->info.complete = true;
+    j->info.icon = !icon ? 0 : j->icon_used && !j->icon_kept ? 1 : -1;
     if (out) *out = j->info;
     app_log("HOME: installed %016llx", (unsigned long long)app);
     ok = true;
