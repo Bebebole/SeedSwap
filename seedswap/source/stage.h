@@ -23,6 +23,7 @@
 // in-place patches (Nintendo's patches, add-on content) to grow a module. Needs the loader's live SD sizes.
 #define STAGE_EXEFS_ROOM (4u * 1024 * 1024)
 #define STAGE_EXEFS_MAX (512u * 1024 * 1024)
+#define STAGE_NPDM_PAD (0x1000u)   // room after main.npdm for a Switch 2 host's larger ACID
 #define STAGE_MAX_FILES 16
 
 typedef struct {

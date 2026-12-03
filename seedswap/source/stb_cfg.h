@@ -4,6 +4,7 @@
 // decoder is compiled, and its zlib decoder (users.c reads SmileBASIC 4 files).
 #pragma once
 #define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG   // custom HOME icons (titleinfo.c)
 #define STBI_SUPPORT_ZLIB
 #define STBI_NO_STDIO
 #define STBI_NO_HDR

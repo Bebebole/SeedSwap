@@ -18,6 +18,7 @@
 #define _GNU_SOURCE
 #include "platform.h"
 #include "sigcmd.h"
+#include "titleinfo.h"
 #include "util.h"
 #include "vfs_raw.h"
 
@@ -840,3 +841,101 @@ int home_launch_version(uint64_t app, uint32_t version) {
     return home_write_file("launch", id, ".txt", text, strlen(text));
 }
 int home_control_invalidate(uint64_t app) { (void)app; return home_failed("home_control_invalidate") ? -1 : 0; }
+int version_list_hide_update(uint64_t app, uint32_t installed_version, char *err, size_t errn) {
+    (void)app;
+    (void)installed_version;
+    snprintf(err, errn, "The version list editor only works on the console.");
+    return -1;
+}
+int version_list_restore(char *err, size_t errn) {
+    snprintf(err, errn, "The version list editor only works on the console.");
+    return -1;
+}
+bool version_list_backup_exists(void) { return false; }
+
+// ---- HTTPS and the keyboard on the PC: curl, and SEEDSWAP_KEYBOARD (the text "typed")
+
+bool plat_https_get(const char *url, const char *headers, uint8_t **out, size_t *n, size_t max,
+                    HttpsProgressFn progress, void *user, char *err, size_t errn) {
+    (void)progress;
+    (void)user;
+    *out = NULL;
+    *n = 0;
+    // one extra header at most here ("Name: value\r\n")
+    char hdr[256] = "";
+    if (headers && *headers) {
+        size_t hl = strcspn(headers, "\r\n");
+        if (hl >= sizeof(hdr) - 8 || memchr(headers, '\'', hl)) {
+            snprintf(err, errn, "Odd header.");
+            return false;
+        }
+        snprintf(hdr, sizeof(hdr), " -H '%.*s'", (int)hl, headers);
+    }
+    // the same rule as on the console, on every request and redirect: curl follows none itself, each one is
+    // checked and asked for here
+    char cur[1100];
+    snprintf(cur, sizeof(cur), "%s", url);
+    for (int hop = 0; hop < 8; hop++) {
+        for (const char *c = cur; *c; c++)
+            if (*c == '\'' || *c == '\\') {
+                snprintf(err, errn, "Odd address.");
+                return false;
+            }
+        char host[256] = "", path[1100] = "/";
+        if (sscanf(cur, "https://%255[^/]%1099s", host, path) < 1 ||
+            titleinfo_host_policy(host, path) == TITLEINFO_HOST_REFUSED) {
+            snprintf(err, errn, "Refused: %.200s", cur);
+            return false;
+        }
+        char tmp[] = "/tmp/seedswap-get-XXXXXX";
+        int fd = mkstemp(tmp);
+        if (fd < 0) {
+            snprintf(err, errn, "No temporary file.");
+            return false;
+        }
+        close(fd);
+        char cmd[1800], status[1200] = "";
+        snprintf(cmd, sizeof(cmd), "curl -s --max-redirs 0 -A '" TITLEINFO_USER_AGENT "' -H 'Accept: " TITLEINFO_ACCEPT
+                 "' -H 'Accept-Language: " TITLEINFO_ACCEPT_LANGUAGE "'%s -o '%s' -w '%%{http_code} %%{redirect_url}' '%s'",
+                 hdr, tmp, cur);
+        FILE *f = popen(cmd, "r");
+        if (!f || !fgets(status, sizeof(status), f)) status[0] = 0;
+        if (f) pclose(f);
+        int code = atoi(status);
+        const char *loc = strchr(status, ' ');
+        if (code >= 300 && code < 400 && loc && loc[1]) {
+            unlink(tmp);
+            snprintf(cur, sizeof(cur), "%s", loc + 1);
+            continue;
+        }
+        void *b = NULL;
+        size_t len = 0;
+        bool ok = code == 200;
+        if (ok) {
+            FILE *in = fopen(tmp, "rb");
+            ok = in && fseek(in, 0, SEEK_END) == 0 && (len = (size_t)ftell(in)) > 0 && len <= max &&
+                 fseek(in, 0, SEEK_SET) == 0 && (b = malloc(len)) && fread(b, 1, len, in) == len;
+            if (in) fclose(in);
+        }
+        unlink(tmp);
+        if (!ok) {
+            free(b);
+            snprintf(err, errn, "The download failed (%d).", code);
+            return false;
+        }
+        *out = b;
+        *n = len;
+        return true;
+    }
+    snprintf(err, errn, "Too many redirects.");
+    return false;
+}
+
+bool plat_keyboard(const char *guide, const char *initial, char *out, size_t outn) {
+    (void)guide;
+    (void)initial;
+    const char *t = getenv("SEEDSWAP_KEYBOARD");
+    if (!t || !*t) return false;
+    snprintf(out, outn, "%s", t);
+    return true;
+}

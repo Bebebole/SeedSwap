@@ -315,16 +315,17 @@ static uint8_t *small_romfs(const StagePfsFile *f, int n, size_t *size) {
 // control.nacp as NSP Box makes one up, but with the game's name, a publisher (so the name is taken as it is),
 // American English as its one language (the one icon) and the version number as its version text. Save sizes
 // and video capture stay 0: Add to HOME gives such control data its save and turns clips on.
-static void make_nacp(uint8_t *nacp, const char *name, uint64_t id, uint32_t version) {
+static void make_nacp(uint8_t *nacp, const char *name, const char *publisher, uint64_t id,
+                      const char *display_version) {
     memset(nacp, 0, 0x4000);
     for (int i = 0; i < 16; i++) {
         snprintf((char *)nacp + 0x300 * i, 0x200, "%s", name);
-        snprintf((char *)nacp + 0x300 * i + 0x200, 0x100, "Unknown");
+        snprintf((char *)nacp + 0x300 * i + 0x200, 0x100, "%s", publisher && publisher[0] ? publisher : "Unknown");
     }
     nacp[0x3025] = 1;              // asks for a user at start
     wr32(nacp + 0x302c, 1);        // languages: American English
     wr64(nacp + 0x3038, id);
-    snprintf((char *)nacp + 0x3060, 0x10, "%u", version);
+    snprintf((char *)nacp + 0x3060, 0x10, "%s", display_version && display_version[0] ? display_version : "0.0.0");
     wr64(nacp + 0x3070, id + 0x1000);
     wr64(nacp + 0x3078, id);
     nacp[0x3214] = 3;
@@ -346,14 +347,15 @@ static bool file_sink(void *ctx, const void *data, size_t n) {
     return !o->stopped;
 }
 
-bool nupkg_build(const char *nup_path, char *out_path, size_t outn, ProgressFn cb, char *err, size_t errn) {
+bool nupkg_build(const char *nup_path, const char *name_in, const char *publisher_in, const uint8_t *icon,
+                 size_t icon_size, char *out_path, size_t outn, ProgressFn cb, char *err, size_t errn) {
     StubNca nca[3];   // program, control, meta
     memset(nca, 0, sizeof(nca));
     StageExefs x;
     memset(&x, 0, sizeof(x));
     uint8_t *code = NULL, *romfs = NULL, *control = NULL, *nacp = NULL, *meta = NULL, *head = NULL;
     size_t code_size = 0, romfs_size = 0, control_size = 0;
-    char name[0x200], e2[300];
+    char name[0x200], display_version[32], publisher[96], e2[300];
     bool ok = false;
     Nup *n = NULL;
     out_path[0] = 0;
@@ -375,9 +377,14 @@ bool nupkg_build(const char *nup_path, char *out_path, size_t outn, ProgressFn c
     uint64_t id = nup_base(n)->title_id;
     uint32_t version = newest->version;
     if (!nup_exefs(n, newest, id, &x, err, errn)) goto done;
-    nup_name(n, name, sizeof(name));
+    // a name typed in or downloaded (ui.c), else the dump's
+    if (name_in && name_in[0]) snprintf(name, sizeof(name), "%s", name_in);
+    else nup_name(n, name, sizeof(name));
     if (!name[0]) nsp_name_from_file(nup_path, name, sizeof(name));
     if (!name[0]) snprintf(name, sizeof(name), "%016llx", (unsigned long long)id);
+    nup_display_version(n, display_version, sizeof(display_version));
+    if (publisher_in && publisher_in[0]) snprintf(publisher, sizeof(publisher), "%s", publisher_in);
+    else nup_publisher(n, publisher, sizeof(publisher));
     if (!stage_image(&x, x.game_npdm, x.game_npdm_size, &code, &code_size, err, errn)) goto done;
     stage_exefs_free(&x);
 
@@ -390,8 +397,9 @@ bool nupkg_build(const char *nup_path, char *out_path, size_t outn, ProgressFn c
     nca_finish(&nca[0], NCA_PROGRAM, id);
 
     if (!(nacp = malloc(0x4000))) goto done;
-    make_nacp(nacp, name, id, version);
-    StagePfsFile cf[2] = {{"control.nacp", nacp, 0x4000}, {"icon_AmericanEnglish.dat", ICON, sizeof(ICON)}};
+    make_nacp(nacp, name, publisher, id, display_version);
+    StagePfsFile cf[2] = {{"control.nacp", nacp, 0x4000},
+                          {"icon_AmericanEnglish.dat", icon && icon_size ? icon : ICON, icon && icon_size ? icon_size : sizeof(ICON)}};
     if (!(control = small_romfs(cf, 2, &control_size)) || !ivfc_section(&nca[1], control, control_size)) goto done;
     nca_finish(&nca[1], NCA_CONTROL, id);
 
@@ -447,8 +455,8 @@ bool nupkg_build(const char *nup_path, char *out_path, size_t outn, ProgressFn c
     ok = ok && vfs_flush(out) == 0;
     if (o.stopped) snprintf(err, errn, "Stopped.");
     else if (!ok) snprintf(err, errn, "%s cannot be written (%s).", out_path, vfs_last_error());
-    else app_log("HOME: %s made from the .nup: %016llx v%u \"%s\", %lld bytes", out_path, (unsigned long long)id, version,
-                 name, (long long)total);
+    else app_log("HOME: %s made from the .nup: %016llx v%s \"%s\", %lld bytes", out_path, (unsigned long long)id,
+                 display_version, name, (long long)total);
 done:
     if (out) vfs_close(out);
     if (!ok && out_path[0] && vfs_stat(VFS_SD, out_path, NULL, NULL) == 0) vfs_delete(VFS_SD, out_path);

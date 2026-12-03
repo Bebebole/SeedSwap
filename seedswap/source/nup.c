@@ -260,7 +260,10 @@ Nup *nup_open(NupReadFn read, void *user, uint64_t size, char *err, size_t errn)
     n->newest = n->base;
     for (int i = 0; n->base >= 0 && i < n->count; i++) {
         const NupTitle *x = &n->titles[i];
-        if (x->update && x->title_id == (n->titles[n->base].title_id | 0x800) &&
+        // Some dumps give the update the base game's own ID (the kind says it is the update), others the
+        // usual base | 0x800. Accept both.
+        if (x->update && (x->title_id == n->titles[n->base].title_id ||
+                          x->title_id == (n->titles[n->base].title_id | 0x800)) &&
             (n->newest == n->base || x->version > n->titles[n->newest].version))
             n->newest = i;
     }
@@ -352,10 +355,57 @@ void nup_record_name(const uint8_t *b, uint64_t size, char *out, size_t outn) {
     if (!out[0] && (v = field(b, size, 2, &len))) pkg_nacp_names(v, len, out, outn, NULL, 0);
 }
 
+static uint8_t *record_read(const Nup *n, int i, uint64_t *size) {
+    *size = 0;
+    if (i < 0 || i >= n->count) return NULL;
+    uint64_t sz = n->blob_size[i];
+    uint8_t *b = sz >= 8 ? malloc((size_t)sz) : NULL;
+    if (b && n->read(n->user, n->blob_off[i], b, (size_t)sz)) {
+        free(b);
+        return NULL;
+    }
+    *size = sz;
+    return b;
+}
+
+void nup_display_version(const Nup *n, char *out, size_t outn) {
+    out[0] = 0;
+    int i = n->newest >= 0 ? n->newest : n->base;
+    uint64_t size = 0;
+    uint8_t *b = record_read(n, i, &size);
+    if (b) {
+        uint32_t len = 0;
+        const uint8_t *v = field(b, size, 4, &len);
+        if (v) text_of(v, len, out, outn);
+        free(b);
+    }
+    if (!out[0] && i >= 0) {
+        uint32_t v = n->titles[i].version;
+        snprintf(out, outn, "%u.%u.%u", (v >> 16) & 0xffff, (v >> 8) & 0xff, v & 0xff);
+    }
+    if (!out[0]) snprintf(out, outn, "0.0.0");
+}
+
+void nup_publisher(const Nup *n, char *out, size_t outn) {
+    out[0] = 0;
+    int order[2] = {n->base, n->newest};
+    for (int k = 0; k < 2 && !out[0]; k++) {
+        int i = order[k];
+        if (i < 0 || (k && i == order[0])) continue;
+        uint64_t size = 0;
+        uint8_t *b = record_read(n, i, &size);
+        if (!b) continue;
+        uint32_t len = 0;
+        const uint8_t *v = field(b, size, 2, &len);
+        if (v && len >= 0x300) text_of(v + 0x200, len - 0x200, out, outn);
+        free(b);
+    }
+}
+
 static void name_in(const Nup *n, int i, char *out, size_t outn) {
-    uint64_t size = n->blob_size[i];
-    uint8_t *b = size >= 8 ? malloc((size_t)size) : NULL;
-    if (b && !n->read(n->user, n->blob_off[i], b, (size_t)size)) nup_record_name(b, size, out, outn);
+    uint64_t size = 0;
+    uint8_t *b = record_read(n, i, &size);
+    if (b) nup_record_name(b, size, out, outn);
     free(b);
 }
 
