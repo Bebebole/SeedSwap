@@ -126,14 +126,14 @@ StageFile *stage_file(StageExefs *x, const char *name) {
 static const uint8_t HOST_MASKED[32] = {0x3b, 0xc1, 0x52, 0x4a, 0xb3, 0xfe, 0xe8, 0xaa, 0x35, 0x67, 0xb8,
                                         0xae, 0xcc, 0x28, 0x06, 0x91, 0x9d, 0x6e, 0x65, 0xf1, 0x4a, 0xe4,
                                         0xf7, 0x91, 0xb4, 0x8e, 0x4a, 0xd3, 0x74, 0xbf, 0x97, 0x69};
-static const uint8_t META_FIELDS[][2] = {{0x0C, 0x0D}, {0x0E, 0x10}, {0x14, 0x18}, {0x1C, 0x20}};
+static const uint8_t META_FIELDS[][2] = {{0x0C, 0x0D}, {0x0E, 0x18}, {0x1C, 0x20}};
 
 bool host_npdm_valid(const uint8_t *npdm, size_t n) {
     if (n != 1604) return false;
     uint8_t *copy = malloc(n), digest[32];
     if (!copy) return false;
     memcpy(copy, npdm, n);
-    for (int i = 0; i < 4; i++) memset(copy + META_FIELDS[i][0], 0, META_FIELDS[i][1] - META_FIELDS[i][0]);
+    for (int i = 0; i < 3; i++) memset(copy + META_FIELDS[i][0], 0, META_FIELDS[i][1] - META_FIELDS[i][0]);
     fsha256(copy, n, digest);
     free(copy);
     return !memcmp(digest, HOST_MASKED, 32);
@@ -152,7 +152,7 @@ bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size
     uint8_t *n = malloc(host_size);
     if (!n) return fail(err, errn, "Not enough memory.");
     memcpy(n, host, host_size);
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 3; i++)
         memcpy(n + META_FIELDS[i][0], game + META_FIELDS[i][0], META_FIELDS[i][1] - META_FIELDS[i][0]);
     *out = n;
     return true;

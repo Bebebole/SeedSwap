@@ -54,7 +54,7 @@ static const uint8_t ACID_MODULI[2][256] = {
     },
 };
 
-static const uint8_t META_FIELDS[][2] = {{0x0C, 0x0D}, {0x0E, 0x10}, {0x14, 0x18}, {0x1C, 0x20}};
+static const uint8_t META_FIELDS[][2] = {{0x0C, 0x0D}, {0x0E, 0x18}, {0x1C, 0x20}};
 
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
@@ -153,7 +153,7 @@ bool npdm_for_game(const uint8_t *host, size_t hn, const uint8_t *game, size_t g
     uint8_t *d = malloc(hn);
     if (!d) return false;
     memcpy(d, host, hn);
-    for (int i = 0; i < 4; i++) memcpy(d + META_FIELDS[i][0], game + META_FIELDS[i][0], META_FIELDS[i][1] - META_FIELDS[i][0]);
+    for (int i = 0; i < 3; i++) memcpy(d + META_FIELDS[i][0], game + META_FIELDS[i][0], META_FIELDS[i][1] - META_FIELDS[i][0]);
     *out = d;
     return true;
 }
